@@ -161,6 +161,16 @@ if(BUILD_TESTING)
             "${TSAC_TEST_MODEL_DIR}/dac_mono_q8.bin" "${TSAC_TEST_MODEL_DIR}/tsac_mono_q8.bin")
     endif()
 
+    if(TSAC_HAVE_VULKAN)
+        add_executable(test_vk_transformer tests/test_vk_transformer.c)
+        target_include_directories(test_vk_transformer PRIVATE include src)
+        target_link_libraries(test_vk_transformer PRIVATE tsac-ng-lib)
+        if(TSAC_TEST_MODEL_DIR)
+            add_test(NAME vk_transformer_mono COMMAND test_vk_transformer
+                "${TSAC_TEST_MODEL_DIR}/dac_mono_q8.bin" "${TSAC_TEST_MODEL_DIR}/tsac_mono_q8.bin" 16 6 1)
+        endif()
+    endif()
+
     if(UNIX)
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)

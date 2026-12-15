@@ -68,11 +68,18 @@ int tsac_compress(TSACContext *ctx,
             uint8_t *payload = NULL;
             size_t payload_len = 0;
             uint32_t crc = 0;
-            /* The entropy model defines the bitstream. Vulkan still runs the
-             * DAC, but unverified driver arithmetic must not produce new files. */
-            const int n_streams = 1;
-            ret = tsac_normal_encode(codebook_indices, n_frames, n_codebooks,
-                                     ctx->trf, &payload, &payload_len, &crc);
+            int n_streams = 1;
+            if (ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
+                n_streams = (n_frames + 1023) / 1024;
+                if (n_streams < 1) n_streams = 1;
+                if (n_streams > 128) n_streams = 128;
+                ret = tsac_vk_normal_encode(ctx->backend_priv, codebook_indices,
+                                            n_frames, n_codebooks, ctx->trf,
+                                            n_streams, &payload, &payload_len, &crc);
+            } else {
+                ret = tsac_normal_encode(codebook_indices, n_frames, n_codebooks,
+                                         ctx->trf, &payload, &payload_len, &crc);
+            }
             if (ret == TSAC_OK) {
                 ret = txc_write_normal(&hdr, n_frames, n_streams, payload, payload_len, crc,
                                        out_data, out_size);
@@ -117,23 +124,25 @@ int tsac_decompress(TSACContext *ctx,
     if (hdr.version >= 1) {
         ret = ensure_transformer_loaded(ctx, is_stereo_model);
         if (ret != TSAC_OK) return ret;
-        ret = tsac_normal_decode(payload, payload_len, ctx->trf,
-                                 (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                 n_streams, n_ch_streams, ctx->n_threads,
-                                 expected_crc, 1,
-                                 &codebook_indices, &n_frames);
-        if (ret == TSAC_ERR_CRC && ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
-            /* Old GPU encoders can differ from the CPU model. Only use the
-             * legacy decode if it reconstructs the exact original indices. */
-            fprintf(stderr, "tsac-ng: retrying legacy Vulkan Transformer after CPU CRC mismatch\n");
-            int legacy = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
-                                                (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                                n_streams, n_ch_streams, expected_crc, 1,
-                                                &codebook_indices, &n_frames);
-            if (legacy == TSAC_OK) {
-                fprintf(stderr, "tsac-ng: legacy Vulkan Transformer CRC verified\n");
-                ret = TSAC_OK;
+        if (ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
+            ret = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
+                                        (int)hdr.n_blocks, (int)hdr.n_codebooks,
+                                        n_streams, n_ch_streams, expected_crc, 1,
+                                        &codebook_indices, &n_frames);
+            if (ret == TSAC_ERR_CRC) {
+                fprintf(stderr, "tsac-ng: Vulkan Transformer CRC mismatch, falling back to CPU Transformer\n");
+                ret = tsac_normal_decode(payload, payload_len, ctx->trf,
+                                         (int)hdr.n_blocks, (int)hdr.n_codebooks,
+                                         n_streams, n_ch_streams, ctx->n_threads,
+                                         expected_crc, 1,
+                                         &codebook_indices, &n_frames);
             }
+        } else {
+            ret = tsac_normal_decode(payload, payload_len, ctx->trf,
+                                     (int)hdr.n_blocks, (int)hdr.n_codebooks,
+                                     n_streams, n_ch_streams, ctx->n_threads,
+                                     expected_crc, 1,
+                                     &codebook_indices, &n_frames);
         }
         if (ret != TSAC_OK) return ret;
     } else {

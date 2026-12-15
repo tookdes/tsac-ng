@@ -138,8 +138,13 @@ def run(args, engine, action, source, dest, fast, quality, model_channels, frame
         marker = "[vk_enc]" if action == "c" else "[vk_dac]"
         check(marker in text, f"{dest.name}: missing {marker}, see {log}")
     if not official:
-        marker = "[trf_enc]" if action == "c" else "[trf_dec]"
-        check((marker in text) != fast and "[vk_trf_" not in text,
+        if engine == "vk":
+            marker = "[vk_trf_enc]" if action == "c" else "[vk_trf_dec]"
+            other = "[trf_enc]" if action == "c" else "[trf_dec]"
+        else:
+            marker = "[trf_enc]" if action == "c" else "[trf_dec]"
+            other = "[vk_trf_"
+        check((marker in text) != fast and other not in text,
               f"{dest.name}: unexpected entropy path, see {log}")
 
 

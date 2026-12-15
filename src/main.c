@@ -15,7 +15,7 @@ static void print_usage(const char *prog)
         "  c    compress 44100 Hz mono/stereo WAV (PCM 8/16/24/32, float32)\n"
         "  d    decompress TSAC/TXC to 44100 Hz float32 WAV\n"
         "  t    compress then decompress\n\n"
-        "  --vulkan                request Vulkan DAC (default CPU)\n"
+        "  --vulkan                request Vulkan GPU (DAC + Transformer; default CPU)\n"
         "  -T n                    CPU thread count (default 1)\n"
         "  -q --n_codebooks n      encoder quality: 1-9 mono, 1-12 stereo (default max)\n"
         "  -f --fast               skip Transformer when encoding; decode auto-detects\n"
