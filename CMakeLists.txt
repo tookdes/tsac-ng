@@ -12,6 +12,9 @@ find_package(Threads REQUIRED)
 
 option(TSAC_X86_AVX2 "Require AVX2 and FMA on every target CPU" OFF)
 option(USE_VULKAN "Build the dynamically loaded Vulkan backend when headers exist" OFF)
+set(TSAC_TEST_MODEL_DIR "" CACHE PATH "Optional directory containing the matching codec weights")
+option(TSAC_TEST_VULKAN_TRANSFORMER "Run the model-backed experimental Vulkan Transformer interop tests" OFF)
+option(TSAC_TEST_VULKAN_TRANSFORMER_LONG "Also test the 1024/1025-frame entropy stream boundary" OFF)
 
 # Do not advertise incomplete research backends or silently run them on CPU.
 foreach(backend CUDA HIP LLVM)
@@ -77,6 +80,20 @@ if(USE_VULKAN)
     endif()
 endif()
 message(STATUS "tsac-ng ${PROJECT_VERSION}: Vulkan=${TSAC_HAVE_VULKAN}, require AVX2+FMA=${TSAC_X86_AVX2}")
+if(TSAC_TEST_VULKAN_TRANSFORMER_LONG AND NOT TSAC_TEST_VULKAN_TRANSFORMER)
+    message(FATAL_ERROR "Long Vulkan Transformer tests require TSAC_TEST_VULKAN_TRANSFORMER=ON")
+endif()
+if(TSAC_TEST_VULKAN_TRANSFORMER)
+    if(NOT BUILD_TESTING OR NOT TSAC_HAVE_VULKAN OR NOT IS_DIRECTORY "${TSAC_TEST_MODEL_DIR}")
+        message(FATAL_ERROR
+            "Vulkan Transformer tests require BUILD_TESTING=ON, a Vulkan build and TSAC_TEST_MODEL_DIR")
+    endif()
+    foreach(model dac_mono_q8 tsac_mono_q8 dac_stereo_q8 tsac_stereo_q8)
+        if(NOT EXISTS "${TSAC_TEST_MODEL_DIR}/${model}.bin")
+            message(FATAL_ERROR "Vulkan Transformer tests require ${model}.bin in TSAC_TEST_MODEL_DIR")
+        endif()
+    endforeach()
+endif()
 
 add_library(tsac-ng-lib SHARED
     src/tsac_codec.c
@@ -150,12 +167,15 @@ if(BUILD_TESTING)
     endforeach()
     target_link_libraries(test_codec PRIVATE tsac-ng-lib)
     target_link_libraries(test_cpu_dispatch PRIVATE Threads::Threads)
+    # The planner only uses device-limit numbers, not Vulkan headers, an ICD or weights.
+    add_executable(test_vk_plan tests/test_vk_plan.c)
+    target_include_directories(test_vk_plan PRIVATE src)
+    add_test(NAME test_vk_plan COMMAND test_vk_plan)
 
     # Never fetch weights during configure, build or test.
     add_executable(test_transformer src/test_transformer.c)
     target_include_directories(test_transformer PRIVATE src)
     target_link_libraries(test_transformer PRIVATE tsac-ng-lib)
-    set(TSAC_TEST_MODEL_DIR "" CACHE PATH "Optional directory containing a matching mono DAC and Transformer pair")
     if(TSAC_TEST_MODEL_DIR)
         add_test(NAME transformer_mono COMMAND test_transformer
             "${TSAC_TEST_MODEL_DIR}/dac_mono_q8.bin" "${TSAC_TEST_MODEL_DIR}/tsac_mono_q8.bin")
@@ -165,16 +185,32 @@ if(BUILD_TESTING)
         add_executable(test_vk_transformer tests/test_vk_transformer.c)
         target_include_directories(test_vk_transformer PRIVATE include src)
         target_link_libraries(test_vk_transformer PRIVATE tsac-ng-lib)
-        if(TSAC_TEST_MODEL_DIR)
-            add_test(NAME vk_transformer_mono COMMAND test_vk_transformer
-                "${TSAC_TEST_MODEL_DIR}/dac_mono_q8.bin" "${TSAC_TEST_MODEL_DIR}/tsac_mono_q8.bin" 16 6 1)
+        if(TSAC_TEST_VULKAN_TRANSFORMER)
+            function(tsac_add_vk_interop name model frames books streams labels timeout)
+                add_test(NAME "${name}" COMMAND test_vk_transformer
+                    "${TSAC_TEST_MODEL_DIR}/dac_${model}_q8.bin" "${TSAC_TEST_MODEL_DIR}/tsac_${model}_q8.bin"
+                    "${frames}" "${books}" "${streams}")
+                set_tests_properties("${name}" PROPERTIES LABELS "${labels}" TIMEOUT "${timeout}")
+            endfunction()
+            foreach(model mono stereo)
+                tsac_add_vk_interop("vk_transformer_${model}" "${model}" 16 6 1 "vulkan-transformer" 300)
+                if(TSAC_TEST_VULKAN_TRANSFORMER_LONG)
+                    # q1 keeps boundary and CPU refills tractable; use the CLI matrix for q6/max-quality.
+                    tsac_add_vk_interop("vk_transformer_${model}_1024" "${model}" 1024 1 1
+                        "vulkan-transformer;vulkan-transformer-long" 3600)
+                    tsac_add_vk_interop("vk_transformer_${model}_1025" "${model}" 1025 1 2
+                        "vulkan-transformer;vulkan-transformer-long" 3600)
+                endif()
+            endforeach()
         endif()
     endif()
 
-    if(UNIX)
-        find_package(Python3 COMPONENTS Interpreter QUIET)
-        if(Python3_Interpreter_FOUND)
-            add_test(NAME test_download_models COMMAND "${Python3_EXECUTABLE}"
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME test_validate_local COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_validate_local.py")
+        if(UNIX)
+            add_test(NAME test_download_models COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_download_models.py")
         endif()
     endif()

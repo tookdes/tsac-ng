@@ -13,6 +13,17 @@ import wave
 
 RATE = 44100
 BLOCK = 512
+TONE_HZ = (440, 659)
+# Match diagnostic lines, not filenames printed by verbose mode.
+REJECTED_DIAGNOSTICS = (
+    "invalid crc32", "error: invalid crc32", "error: crc mismatch;",
+    "tsac-ng: normal-mode crc32 mismatch", "warning: vulkan init failed, falling back to cpu",
+    "tsac-ng: retrying legacy vulkan transformer", "tsac-ng: vulkan transformer crc mismatch",
+    "tsac-ng: vulkan transformer encode unavailable", "tsac-ng: vulkan transformer decode unavailable",
+)
+CPU_TRF = ("[trf_enc]", "[trf_dec]")
+VK_TRF = ("[vk_trf_enc]", "[vk_trf_dec]")
+GPU_ENGINES = ("vk", "vk-trf")
 
 
 def check(ok, message):
@@ -39,11 +50,20 @@ def tone(path, channels, frames):
         wav.setparams((channels, 2, RATE, frames, "NONE", "not compressed"))
         for start in range(0, frames, BLOCK):
             pcm = [round(9000 * math.sin(2 * math.pi * freq * i / RATE))
-                   for i in range(start, start + BLOCK) for freq in (440, 659)[:channels]]
+                   for i in range(start, start + BLOCK) for freq in TONE_HZ[:channels]]
             wav.writeframesraw(struct.pack(f"<{len(pcm)}h", *pcm))
 
 
-def samples(path, channels, frames):
+def check_tone_order(path, energy, s1, s2, coeff, frames):
+    # Goertzel power at the two test frequencies, independent of phase and gain.
+    for ch in range(2):
+        power = [s1[ch][i]**2 + s2[ch][i]**2 - coeff[i] * s1[ch][i] * s2[ch][i]
+                 for i in range(2)]
+        check(power[ch] > max(1.5 * power[1 - ch], 0.05 * energy[ch] * frames),
+              f"{path}: channel {ch + 1} does not carry its expected {TONE_HZ[ch]} Hz test tone")
+
+
+def samples(path, channels, frames, tone_order=False):
     # Only the PCM16 and float32 WAV outputs of the two local decoders.
     with path.open("rb") as wav:
         header = wav.read(12)
@@ -65,6 +85,9 @@ def samples(path, channels, frames):
         check(size == channels * frames * width, f"{path}: unexpected sample count")
         rms = [0.0] * channels
         separation = 0.0
+        if tone_order:
+            coeff = [2 * math.cos(2 * math.pi * hz / RATE) for hz in TONE_HZ]
+            s1, s2 = [[0.0, 0.0] for _ in range(2)], [[0.0, 0.0] for _ in range(2)]
         for _ in range(frames // BLOCK):
             block = struct.unpack(f"<{channels * BLOCK}{'h' if width == 2 else 'f'}",
                                   wav.read(channels * BLOCK * width))
@@ -72,25 +95,46 @@ def samples(path, channels, frames):
                 if width == 2:
                     value /= 32768
                 check(math.isfinite(value), "non-finite PCM")
-                rms[index % channels] += value * value
-                if index % channels == 0:
+                ch = index % channels
+                rms[ch] += value * value
+                if tone_order:
+                    for i, c in enumerate(coeff):
+                        s1[ch][i], s2[ch][i] = value + c * s1[ch][i] - s2[ch][i], s1[ch][i]
+                if ch == 0:
                     left = value
                 else:
                     separation += (left - value) ** 2
                 yield value
         check(channels == 1 or separation > frames * 1e-8, f"{path}: indistinguishable channels")
         check(min(rms) > frames * 1e-8, f"{path}: near-silent channel")
+        if tone_order:
+            check_tone_order(path, rms, s1, s2, coeff, frames)
 
 
-def compare(ref, test, channels, frames, strict=True):
-    peak = total = 0.0
+def compare(ref, test, channels, frames, strict=True, tone_order=False):
+    peak = total = lr_dot = lr_ref = lr_test = 0.0
     # Exhaust both generators so both sets of channel checks run.
-    left, right = samples(ref, channels, frames), samples(test, channels, frames)
-    for _ in range(channels * frames):
-        diff = abs(next(left) - next(right))
+    left = samples(ref, channels, frames, tone_order)
+    right = samples(test, channels, frames, tone_order)
+    for i in range(channels * frames):
+        a, b = next(left), next(right)
+        diff = abs(a - b)
         peak = max(peak, diff)
         total += diff * diff
+        if channels == 2 and not strict and not tone_order:
+            if i % 2:
+                da, db = a_l - a, b_l - b
+                lr_dot += da * db
+                lr_ref += da * da
+                lr_test += db * db
+            else:
+                a_l, b_l = a, b
     check(next(left, None) is None and next(right, None) is None, "extra PCM")
+    if channels == 2 and not strict and not tone_order:
+        # For an existing dual-mono sample (unknown tones), only certify order
+        # when the L-R signal agrees better in-place than after swapping L/R.
+        lr_corr = lr_dot / math.sqrt(lr_ref * lr_test)
+        check(lr_corr > 0.1, f"{test}: channel order swaps or cannot be verified against {ref}")
     rmse = math.sqrt(total / (channels * frames))
     if strict:
         print(f"{test.name}: same-stream RMSE={rmse:.6g}, max={peak:.6g}", flush=True)
@@ -114,42 +158,44 @@ def run(args, engine, action, source, dest, fast, quality, model_channels, frame
             flags += ["-M", str(args.models / ("tsac_" + suffix))]
         if engine == "vk":
             flags += ["--vulkan"]
+        elif engine == "vk-trf":
+            flags += ["--vulkan-transformer"]
     if action == "c":
         flags += ["-q", str(quality)]
         if fast:
             flags += ["-f"]
     cmd = [str(exe), *flags, action, str(source), str(dest)]
-    start = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=exe.parent, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=600)
-    elapsed = time.perf_counter() - start
     log = dest.with_name(dest.name + ".log")
+    start = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, cwd=exe.parent, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=args.timeout)
+    except subprocess.TimeoutExpired as e:
+        log.write_bytes((e.output or b"") + f"\n[validator] timed out after {args.timeout}s\n".encode())
+        raise ValueError(f"{dest.name}: timeout after {args.timeout}s, see {log}") from None
+    elapsed = time.perf_counter() - start
     log.write_bytes(proc.stdout)
-    text = proc.stdout.decode(errors="replace").lower()
+    lines = [line.strip().lower() for line in proc.stdout.decode(errors="replace").splitlines()]
     print(f"{dest.name}: {elapsed:.3f}s, {frames / RATE / elapsed:.2f}x realtime",
           flush=True)
     check(proc.returncode == 0 and dest.is_file() and dest.stat().st_size,
           f"{dest.name}: exit {proc.returncode}, see {log}")
-    check(not any(s in text for s in ("crc32 mismatch", "invalid crc", "falling back", "fallback")),
-          f"{dest.name}: CRC or fallback diagnostic, see {log}")
-    if engine == "vk":
-        gpu = [line for line in text.splitlines() if "[vk] gpu:" in line]
-        check(any(args.gpu.lower() in line for line in gpu), f"wrong Vulkan device: {gpu}")
+    check(not any(line.startswith(REJECTED_DIAGNOSTICS) for line in lines),
+          f"{dest.name}: CRC, retry or fallback diagnostic, see {log}")
+    if engine in GPU_ENGINES:
+        gpu = [line[len("[vk] gpu:"):].strip() for line in lines if line.startswith("[vk] gpu:")]
+        check(any(args.gpu.lower() in name for name in gpu), f"wrong Vulkan device: {gpu}")
         marker = "[vk_enc]" if action == "c" else "[vk_dac]"
-        check(marker in text, f"{dest.name}: missing {marker}, see {log}")
+        check(any(line.startswith(marker) for line in lines), f"{dest.name}: missing {marker}, see {log}")
     if not official:
-        if engine == "vk":
-            marker = "[vk_trf_enc]" if action == "c" else "[vk_trf_dec]"
-            other = "[trf_enc]" if action == "c" else "[trf_dec]"
-        else:
-            marker = "[trf_enc]" if action == "c" else "[trf_dec]"
-            other = "[vk_trf_"
-        check((marker in text) != fast and other not in text,
-              f"{dest.name}: unexpected entropy path, see {log}")
+        expected = () if fast else ((VK_TRF if engine == "vk-trf" else CPU_TRF)[action == "d"],)
+        found = {mark for mark in CPU_TRF + VK_TRF for line in lines if line.startswith(mark)}
+        check(found == set(expected), f"{dest.name}: unexpected entropy path {found}, see {log}")
 
 
 def decode_matrix(args, engines, stream, origin, fast, quality, channels, frames,
                   official_diffs, dual=False):
+    tone_order = channels == 2 and not dual
     ref = None
     ref_engine = None
     for dec in engines:
@@ -159,14 +205,33 @@ def decode_matrix(args, engines, stream, origin, fast, quality, channels, frames
             ref = wav
             ref_engine = dec
             if len(engines) == 1:
-                for _ in samples(ref, channels, frames):
+                for _ in samples(ref, channels, frames, tone_order):
                     pass
         else:
             strict = (ref_engine != "bellard" and dec != "bellard")
-            rmse, peak = compare(ref, wav, channels, frames, strict=strict)
+            rmse, peak = compare(ref, wav, channels, frames, strict=strict, tone_order=tone_order)
             if not strict:
                 mode = "Dual-Fast" if dual else ("Fast" if fast else "Normal")
                 official_diffs.append((wav.name, mode, channels, rmse, peak))
+
+
+def check_stream_header(stream, origin, fast, channels, quality, blocks, require_vk_streams=None):
+    with stream.open("rb") as f:
+        header = f.read(8 if fast else 14)
+    check(header[:8] == b"FBAZ" + bytes([0, int(not fast), 1 + 128 * (channels - 1), quality]),
+          f"{stream}: unexpected mode, channels or codebooks")
+    if not fast:
+        check(len(header) == 14, f"{stream}: short Normal header")
+        frames, streams = struct.unpack(">IH", header[8:])
+        check(frames == blocks and streams > 0, f"{stream}: unexpected Normal frame or stream count")
+        if origin == "local" and stream.name.startswith("vk-trf-"):
+            limit = min(128, (blocks + 1023) // 1024)
+            check(streams <= limit, f"{stream}: expected at most {limit} Normal entropy stream(s), got {streams}")
+            if require_vk_streams is not None:
+                check(streams == require_vk_streams,
+                      f"{stream}: expected {require_vk_streams} Normal entropy stream(s), got {streams}")
+        elif origin == "local" and stream.name.startswith(("cpu-", "vk-")):
+            check(streams == 1, f"{stream}: expected 1 Normal entropy stream, got {streams}")
 
 
 def main():
@@ -174,7 +239,13 @@ def main():
     parser.add_argument("--ng", type=Path, required=True, help="local tsac-ng binary")
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="new directory, never overwritten")
-    parser.add_argument("--gpu", help="also require Vulkan on a device matching this substring")
+    parser.add_argument("--gpu", help="also require Vulkan DAC on a device matching this substring")
+    parser.add_argument("--vulkan-transformer", action="store_true",
+                        help="require the experimental GPU Transformer path instead of stable Vulkan DAC + CPU Transformer")
+    parser.add_argument("--require-vulkan-streams", type=int, metavar="COUNT",
+                        help="require this exact Normal stream count for experimental local encodes")
+    parser.add_argument("--timeout", type=int, default=1800, metavar="SECONDS",
+                        help="per-command timeout in seconds (default: %(default)s)")
     parser.add_argument("--bellard", type=Path, help="also use a local official tsac executable")
     parser.add_argument("--bellard-cuda", action="store_true", help="NVIDIA only: official tsac --cuda")
     parser.add_argument("--max-quality", action="store_true", help="use 9/12 codebooks instead of 6")
@@ -184,7 +255,13 @@ def main():
     parser.add_argument("--blocks", type=int, default=48)
     args = parser.parse_args()
     check(not args.bellard_cuda or args.bellard, "--bellard-cuda requires --bellard")
+    check(not args.vulkan_transformer or args.gpu, "--vulkan-transformer requires --gpu")
+    check(args.timeout > 0, "--timeout must be positive")
     check(1 <= args.blocks <= 4096, "Use 1 to 4096 blocks")
+    if args.require_vulkan_streams is not None:
+        check(args.vulkan_transformer, "--require-vulkan-streams requires --vulkan-transformer")
+        check(1 <= args.require_vulkan_streams <= min(128, (args.blocks + 1023) // 1024),
+              "requested Vulkan stream count exceeds the range for --blocks")
     for key in ("ng", "models", "bellard", "peer", "dual_fast"):
         path = getattr(args, key)
         if path is not None:
@@ -192,8 +269,9 @@ def main():
     check_models(args.models, args.mono_only)
     args.out = out = args.out.resolve()
     out.mkdir(parents=True)
-    engines = ["cpu"] + (["vk"] if args.gpu else []) + (["bellard"] if args.bellard else [])
-    print("Testing:", engines, "peer:", bool(args.peer), flush=True)
+    vk_engine = "vk-trf" if args.vulkan_transformer else "vk"
+    engines = ["cpu"] + ([vk_engine] if args.gpu else []) + (["bellard"] if args.bellard else [])
+    print("Testing:", engines, "blocks:", args.blocks, "peer:", bool(args.peer), flush=True)
     frames = args.blocks * BLOCK
     official_diffs = []
     for channels in ([1] if args.mono_only else [1, 2]):
@@ -209,7 +287,7 @@ def main():
                 streams.append(("local", stream))
             if args.peer:
                 peer_found = 0
-                for enc in ("cpu", "vk", "bellard"):
+                for enc in ("cpu", vk_engine, "bellard"):
                     peer = args.peer / f"{enc}-{channels}ch.{ext}"
                     if peer.exists():
                         streams.append(("peer", peer))
@@ -219,10 +297,8 @@ def main():
                 check(peer_found > 0,
                       f"{args.peer}: no peer streams found for {channels}ch .{ext}")
             for origin, stream in streams:
-                with stream.open("rb") as f:
-                    header = f.read(8)
-                check(header == b"FBAZ" + bytes([0, int(not fast), 1 + 128 * (channels - 1), quality]),
-                      f"{stream}: unexpected mode, channels or codebooks")
+                check_stream_header(stream, origin, fast, channels, quality, args.blocks,
+                                    args.require_vulkan_streams)
                 decode_matrix(args, engines, stream, origin, fast, quality, channels, frames,
                               official_diffs)
     if args.dual_fast:

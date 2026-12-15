@@ -53,6 +53,8 @@ typedef enum {
 #define TSAC_ERR_BACKEND   -7
 #define TSAC_ERR_INTERNAL  -8
 #define TSAC_ERR_CRC       -9 /* Normal-mode codebook checksum mismatch */
+#define TSAC_ERR_VK_UNAVAILABLE -10 /* Vulkan Transformer unavailable for this operation */
+#define TSAC_ERR_VK_DEVICE_LOST  -11 /* Vulkan device no longer safe to use */
 
 /*
  * Create/destroy codec context.
@@ -69,6 +71,17 @@ TSACContext *tsac_init(TSACBackend backend, int n_threads, const char *model_pat
 
 /* Configure fast mode (1 = skip transformer, 0 = normal transformer + range coder) */
 void tsac_set_fast_mode(TSACContext *ctx, int fast);
+
+/*
+ * Opt in to the experimental Vulkan Transformer for Normal mode. By default
+ * Vulkan accelerates the DAC, and new Normal streams use CPU entropy coding.
+ * A default-mode Vulkan decoder may retry the GPU on a CPU CRC mismatch.
+ * Experimental streams may not decode on CPUs or on other Vulkan drivers.
+ * Recoverable Transformer failures can fall back to CPU. Fast is unaffected.
+ * Returns TSAC_ERR_VK_UNAVAILABLE if enabling without an active Vulkan backend.
+ * Passing zero restores the default.
+ */
+int tsac_set_vulkan_transformer(TSACContext *ctx, int enabled);
 
 /* Set explicit transformer model path (otherwise auto-detected next to DAC model) */
 int  tsac_set_trf_model(TSACContext *ctx, const char *trf_model_path);

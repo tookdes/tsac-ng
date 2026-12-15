@@ -44,6 +44,10 @@ int  tsac_vk_decode(void *priv, void *model,
 /* Release cached GPU weights and borrowed tensor pointers before replacing a DAC. */
 void tsac_vk_reset_models(void *priv);
 void tsac_vk_shutdown(void *priv);
+/* Check capacity before recording commands. Only an encoder may choose fewer streams. */
+int  tsac_vk_normal_plan(void *vk_priv, const void *tf_ptr,
+                         int requested_streams, int n_ch_streams,
+                         int allow_reduce, int *out_streams);
 int  tsac_vk_normal_decode(void *vk_priv,
                            const uint8_t *compressed, size_t comp_len,
                            const void *tf_ptr,

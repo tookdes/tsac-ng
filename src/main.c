@@ -15,7 +15,9 @@ static void print_usage(const char *prog)
         "  c    compress 44100 Hz mono/stereo WAV (PCM 8/16/24/32, float32)\n"
         "  d    decompress TSAC/TXC to 44100 Hz float32 WAV\n"
         "  t    compress then decompress\n\n"
-        "  --vulkan                request Vulkan GPU (DAC + Transformer; default CPU)\n"
+        "  --vulkan                request Vulkan DAC + CPU Normal entropy (default CPU)\n"
+        "  --vulkan-transformer    experimental GPU Transformer for Normal; implies --vulkan\n"
+        "                          output may not decode on CPUs or other Vulkan drivers\n"
         "  -T n                    CPU thread count (default 1)\n"
         "  -q --n_codebooks n      encoder quality: 1-9 mono, 1-12 stereo (default max)\n"
         "  -f --fast               skip Transformer when encoding; decode auto-detects\n"
@@ -59,10 +61,13 @@ int main(int argc, char **argv)
 {
     TSACBackend backend = TSAC_BACKEND_CPU;
     int n_threads = 1, quality = 0, verbose = 0, fast = 0;
+    int vulkan_transformer = 0;
     const char *model = NULL, *trf = NULL;
+    enum { OPT_VULKAN_TRANSFORMER = 256 };
     static const struct option long_opts[] = {
         {"cuda", no_argument, 0, 0}, {"hip", no_argument, 0, 0},
         {"vulkan", no_argument, 0, 0}, {"llvm", no_argument, 0, 0},
+        {"vulkan-transformer", no_argument, 0, OPT_VULKAN_TRANSFORMER},
         {"help", no_argument, 0, 'h'}, {"fast", no_argument, 0, 'f'},
         {"n_codebooks", required_argument, 0, 'q'},
         {"separate_channels", no_argument, 0, 's'},
@@ -81,6 +86,10 @@ int main(int argc, char **argv)
                 return 1;
             }
             backend = TSAC_BACKEND_VULKAN;
+            break;
+        case OPT_VULKAN_TRANSFORMER:
+            backend = TSAC_BACKEND_VULKAN;
+            vulkan_transformer = 1;
             break;
         case 's': case 'c': case 1:
             fprintf(stderr, "Error: %s is not supported by this build\n",
@@ -126,7 +135,13 @@ int main(int argc, char **argv)
     TSACContext *ctx = tsac_init(backend, n_threads, model);
     if (!ctx) { fputs("Error: failed to initialize codec\n", stderr); return 1; }
     tsac_set_fast_mode(ctx, fast);
-    int ret = trf ? tsac_set_trf_model(ctx, trf) : TSAC_OK;
+    int ret = TSAC_OK;
+    if (vulkan_transformer) {
+        ret = tsac_set_vulkan_transformer(ctx, 1);
+        /* tsac_init() already reports the fallback when Vulkan is unavailable. */
+        if (ret == TSAC_ERR_VK_UNAVAILABLE) ret = TSAC_OK;
+    }
+    if (ret == TSAC_OK && trf) ret = tsac_set_trf_model(ctx, trf);
     if (ret == TSAC_OK) {
         if (cmd == 'c') ret = tsac_compress_file(ctx, input, output, quality);
         else if (cmd == 'd') ret = tsac_decompress_file(ctx, input, output);
@@ -137,7 +152,10 @@ int main(int argc, char **argv)
         const char *why = ret == TSAC_ERR_CRC ? "CRC mismatch; verify the file and models or try its original encoder build" :
                           ret == TSAC_ERR_FILE ? "file read/write failed" :
                           ret == TSAC_ERR_MODEL ? "missing or incompatible model" :
-                          ret == TSAC_ERR_FORMAT ? "unsupported or incomplete format" : "operation failed";
+                          ret == TSAC_ERR_FORMAT ? "unsupported or incomplete format" :
+                          ret == TSAC_ERR_VK_UNAVAILABLE ? "Vulkan Transformer unavailable" :
+                          ret == TSAC_ERR_VK_DEVICE_LOST ? "Vulkan device lost; retry without Vulkan if the stream is CPU-compatible" :
+                          "operation failed";
         fprintf(stderr, "Error: %s (code %d)\n", why, ret);
         return 1;
     }

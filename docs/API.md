@@ -32,6 +32,11 @@ int main(int argc, char **argv) {
   occur on the first codec operation, so check that result too.
 - `tsac_set_trf_model(ctx, path)` overrides the normal-mode Transformer path.
   Otherwise keep the matching `tsac_{mono,stereo}_q8.bin` next to the DAC.
+- `tsac_set_vulkan_transformer(ctx, 1)` opts into experimental Normal GPU
+  probability inference (check for `TSAC_OK`). Enabling requires an active
+  Vulkan context or returns `TSAC_ERR_VK_UNAVAILABLE`. Pass 0 to restore the
+  default GPU DAC with CPU entropy path. The opt-in option does not promise
+  portability; see [backend notes](GPU_BACKENDS.md).
 - `tsac_set_fast_mode(ctx, 1)` selects v0 encoding. Pass 0 for normal v1.
   The decoder determines the mode from the stream.
 - Use separate contexts for simultaneous operations. Release the context with

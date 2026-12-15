@@ -1,8 +1,8 @@
 /*
- * vulkan_trf.inc — Legacy Vulkan Compute Normal-Mode Transformer.
+ * vulkan_trf.inc — Experimental Vulkan Compute Normal-Mode Transformer.
  *
  * Driver floating-point behavior may differ. Only accept verified CRCs.
- * The public encoder always uses the CPU entropy path.
+ * Standard encoding uses CPU entropy; the Vulkan encoder is opt-in.
  * Included at the bottom of vulkan_arch.c to reuse VkBackend, pfn_vk*, and buffer helpers.
  * Runs all B = n_streams * n_ch_streams streams in parallel on the GPU with:
  *   - 100% VRAM-resident BF8L weights, BF16 codebook embeddings, and packed BF16 KV caches
@@ -13,6 +13,8 @@
 #include "../tsac_transformer.h"
 #include "../range_coder.h"
 #include "vulkan_trf_shaders.h"
+#include "vk_transformer_plan.h"
+#include <inttypes.h>
 
 enum {
     TRF_SH_ACCUM_CB  = 0,
@@ -225,8 +227,8 @@ static int vk_trf_upload_block(struct VkBackend *b, const TfBlock *src, int d, V
 }
 
 static int vk_trf_create_pipelines(struct VkBackend *b, VkTrfCtx *tc) {
-    VkDescriptorSetLayoutBinding bindings[6];
-    for (int i = 0; i < 6; i++) {
+    VkDescriptorSetLayoutBinding bindings[VK_TRF_STORAGE_BINDINGS];
+    for (int i = 0; i < VK_TRF_STORAGE_BINDINGS; i++) {
         memset(&bindings[i], 0, sizeof(bindings[i]));
         bindings[i].binding         = (uint32_t)i;
         bindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -234,12 +236,12 @@ static int vk_trf_create_pipelines(struct VkBackend *b, VkTrfCtx *tc) {
         bindings[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslci.bindingCount = 6;
+    dslci.bindingCount = VK_TRF_STORAGE_BINDINGS;
     dslci.pBindings    = bindings;
     if (pfn_vkCreateDescriptorSetLayout(b->device, &dslci, NULL, &tc->desc_layout) != VK_SUCCESS)
         return -1;
 
-    VkDescriptorPoolSize pool_sz = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u * TRF_MAX_DISPATCHES};
+    VkDescriptorPoolSize pool_sz = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_TRF_STORAGE_BINDINGS * TRF_MAX_DISPATCHES};
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets       = TRF_MAX_DISPATCHES;
     dpci.poolSizeCount = 1;
@@ -314,13 +316,13 @@ static void vk_trf_dispatch(struct VkBackend *b, VkTrfCtx *tc, int sh_idx,
     }
     VkDescriptorSet ds = tc->desc_sets[tc->desc_used++];
     if (!tc->desc_skip_update) {
-        const VkBuf *bufs[6] = {
+        const VkBuf *bufs[VK_TRF_STORAGE_BINDINGS] = {
             b0 ? b0 : &b->dummy, b1 ? b1 : &b->dummy, b2 ? b2 : &b->dummy,
             b3 ? b3 : &b->dummy, b4 ? b4 : &b->dummy, b5 ? b5 : &b->dummy
         };
-        VkDescriptorBufferInfo dbis[6];
-        VkWriteDescriptorSet writes[6];
-        for (int i = 0; i < 6; i++) {
+        VkDescriptorBufferInfo dbis[VK_TRF_STORAGE_BINDINGS];
+        VkWriteDescriptorSet writes[VK_TRF_STORAGE_BINDINGS];
+        for (int i = 0; i < VK_TRF_STORAGE_BINDINGS; i++) {
             dbis[i].buffer = bufs[i]->buf;
             dbis[i].offset = 0;
             dbis[i].range  = VK_WHOLE_SIZE;
@@ -332,7 +334,7 @@ static void vk_trf_dispatch(struct VkBackend *b, VkTrfCtx *tc, int sh_idx,
             writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo     = &dbis[i];
         }
-        pfn_vkUpdateDescriptorSets(b->device, 6, writes, 0, NULL);
+        pfn_vkUpdateDescriptorSets(b->device, VK_TRF_STORAGE_BINDINGS, writes, 0, NULL);
     }
     pfn_vkCmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc->pipes[sh_idx]);
     pfn_vkCmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tc->pipe_layout,
@@ -531,6 +533,53 @@ static int vk_trf_run_codebook_step(struct VkBackend *b, VkTrfCtx *tc,
     return vk_submit_and_wait(b);
 }
 
+int tsac_vk_normal_plan(void *vk_priv, const void *tf_ptr,
+                         int requested_streams, int n_ch_streams,
+                         int allow_reduce, int *out_streams) {
+    const struct VkBackend *b = (const struct VkBackend *)vk_priv;
+    const TSACTransformer *tf = (const TSACTransformer *)tf_ptr;
+    if (!out_streams) return TSAC_ERR_PARAM;
+    *out_streams = 0;
+    if (!b || !b->initialized || !tf || !tf->loaded ||
+        requested_streams < 1 || requested_streams > UINT16_MAX ||
+        n_ch_streams < 1 || n_ch_streams > 127)
+        return TSAC_ERR_PARAM;
+    if (tf->n_ctx != 1024 || tf->d_model != 512 || tf->d_inner != 2048 ||
+        tf->codebook_dim != TF_CB_DIM || tf->vocab_size != TF_VOCAB ||
+        (tf->d_key != 64 && tf->d_key != 128) ||
+        tf->n_layer < 1 || tf->n_layer > TF_MAX_LAYERS ||
+        tf->n_cb_layer < 1 || tf->n_cb_layer > TF_MAX_CB_LAYERS ||
+        tf->n_cb_embeds < 1 || tf->n_cb_embeds > TF_MAX_CB ||
+        tf->n_codebooks < 1 || tf->n_codebooks > TF_MAX_CB)
+        return TSAC_ERR_VK_UNAVAILABLE;
+
+    VkTrfPlanLimits limits = {
+        b->limits.maxStorageBufferRange,
+        b->limits.maxPerStageDescriptorStorageBuffers,
+        b->limits.maxDescriptorSetStorageBuffers,
+        b->limits.maxPerStageResources,
+    };
+    /* For this supported geometry, the embeddings are the largest shared
+     * binding and a temporal BF16 K or V buffer is the largest per-lane one. */
+    uint64_t shared = (uint64_t)tf->n_cb_embeds * TF_VOCAB *
+                      tf->codebook_dim * sizeof(uint16_t);
+    uint64_t per_lane = (uint64_t)tf->n_layer * tf->n_ctx *
+                        tf->d_model * sizeof(uint16_t);
+    int streams = vk_trf_plan_streams(&limits, shared, per_lane,
+                                     requested_streams, n_ch_streams, allow_reduce);
+    if (!streams) {
+        fprintf(stderr, "[vk] Transformer device cannot fit %d stream(s) x %d channel(s) "
+                        "(storage range %" PRIu32 " bytes; storage bindings per stage/set "
+                        "%" PRIu32 "/%" PRIu32 ", stage resources %" PRIu32 ")\n",
+                requested_streams, n_ch_streams, limits.max_storage_buffer_range,
+                limits.max_per_stage_storage_buffers, limits.max_set_storage_buffers,
+                limits.max_per_stage_resources);
+        return TSAC_ERR_VK_UNAVAILABLE;
+    }
+    *out_streams = streams;
+    return TSAC_OK;
+}
+
 static int vk_trf_init_ctx(struct VkBackend *b, VkTrfCtx *tc,
                            const TSACTransformer *tf, int B, int n_cb) {
     memset(tc, 0, sizeof(*tc));
@@ -636,16 +685,16 @@ int tsac_vk_normal_decode(void *vk_priv,
     if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks ||
         n_cb > tf->n_cb_embeds || n_cb > TF_MAX_CB)
         return TSAC_ERR_PARAM;
-    if (tf->d_model != 512 || (tf->d_key != 64 && tf->d_key != 128) || tf->vocab_size != 1024)
-        return TSAC_ERR_BACKEND;
-
     if (n_streams < 1) n_streams = 1;
     if (n_ch_streams < 1) n_ch_streams = 1;
     if (n_streams > n_frames) n_streams = n_frames; /* trailing streams would be empty */
     if (n_ch_streams > 127 || n_streams > UINT16_MAX ||
         (size_t)n_frames > SIZE_MAX / sizeof(int) / n_cb / n_ch_streams)
         return TSAC_ERR_FORMAT;
-    int B = n_streams * n_ch_streams;
+    int planned_streams;
+    int ret = tsac_vk_normal_plan(vk_priv, tf, n_streams, n_ch_streams, 0, &planned_streams);
+    if (ret != TSAC_OK) return ret;
+    int B = planned_streams * n_ch_streams;
 
     fprintf(stderr, "[vk_trf_dec] frames=%d cb=%d streams=%d ch_streams=%d B=%d\n",
             n_frames, n_cb, n_streams, n_ch_streams, B);
@@ -658,7 +707,7 @@ int tsac_vk_normal_decode(void *vk_priv,
     if (!all_idx) goto vk_fail;
 
     RangeCoder rc;
-    int ret = rc_decoder_init(&rc, compressed, comp_len);
+    ret = rc_decoder_init(&rc, compressed, comp_len);
     if (ret != TSAC_OK) {
         free(all_idx);
         vk_trf_destroy(b, &tc);
@@ -799,12 +848,12 @@ int tsac_vk_normal_encode(void *vk_priv,
     if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks ||
         n_cb > tf->n_cb_embeds || n_cb > TF_MAX_CB)
         return TSAC_ERR_PARAM;
-    if (tf->d_model != 512 || (tf->d_key != 64 && tf->d_key != 128) || tf->vocab_size != 1024)
-        return TSAC_ERR_BACKEND;
-
     if (n_streams < 1) n_streams = 1;
     if (n_streams > n_frames) n_streams = n_frames;
-    int B = n_streams;
+    int B;
+    /* The caller records n_streams in the header. Never change it here. */
+    int ret = tsac_vk_normal_plan(vk_priv, tf, n_streams, 1, 0, &B);
+    if (ret != TSAC_OK) return ret;
 
     fprintf(stderr, "[vk_trf_enc] frames=%d cb=%d streams=%d B=%d\n",
             n_frames, n_cb, n_streams, B);
@@ -816,7 +865,7 @@ int tsac_vk_normal_encode(void *vk_priv,
     }
 
     RangeEncoder re;
-    int ret = rc_encoder_init(&re, (size_t)n_frames * n_cb + 256);
+    ret = rc_encoder_init(&re, (size_t)n_frames * n_cb + 256);
     if (ret != TSAC_OK) {
         vk_trf_destroy(b, &tc);
         return ret;

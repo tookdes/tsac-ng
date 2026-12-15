@@ -48,9 +48,11 @@ sh scripts/download_models.sh ./models/tsac
 
 ## 兼容性与性能边界
 
-- **普通模式（v1）**使用 Transformer 和区间编码。CRC32 校验解出的码本索引，失败应返回错误。校验通过不代表输出 WAV 逐采样一致。
+- **普通模式（v1）**使用 Transformer 和区间编码。解码只有在码本索引通过 CRC32 校验后才算成功。校验通过不代表输出 WAV 逐采样一致。
 - **快速模式（v0）**仅按 10 位打包索引，不用 Transformer，**没有 CRC**。需要检查文件完整性时请另存摘要。
-- 默认使用 **CPU**。**Vulkan** 加速 DAC，普通模式的熵编解码默认仍由 CPU 完成，部分旧码流可能需要 Vulkan 重试解码。CUDA、HIP、LLVM 代码仅供研究，当前不能选用。
+- 默认使用 **CPU**。`--vulkan` 加速 DAC，普通模式仍走 CPU 熵编解码，解码遇到 CPU CRC 不匹配时可用 Vulkan 重试旧码流。
+- **`--vulkan-transformer` 是实验选项。** 它把普通模式的 Transformer 放到 GPU，区间编解码仍在 CPU。这样生成的码流可能无法在 CPU 或其他 GPU 上通过校验。保留原始音频；分享或归档时只用 `--vulkan`，不加实验选项。Fast 模式不使用 Transformer。
+- CUDA、HIP、LLVM 代码仅供研究，当前不能选用。
 - 文件接口会缓冲整段 PCM。以 977,205 帧单声道为例，仅 PCM 缓冲就需要 2,001,315,840 字节（1.86 GiB）。旧版输出的 `max_memory` 是按模型大小推算的数字，不是进程峰值。速度和峰值请在目标机器实测。
 
 跨设备使用前请按[实机清单](docs/LOCAL_VALIDATION.md)验证，务必保留原始音频。另见[排查指南](docs/TROUBLESHOOTING.md)。

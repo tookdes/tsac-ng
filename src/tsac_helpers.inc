@@ -1,3 +1,95 @@
+/* Device loss and other unrecoverable failures must not lead to more GPU work. */
+static int can_retry_transformer_on_cpu(int ret)
+{
+    return ret == TSAC_ERR_VK_UNAVAILABLE || ret == TSAC_ERR_MEMORY;
+}
+
+static int encode_normal(TSACContext *ctx, const TSCHeader *hdr,
+                         const int *indices, int n_frames, int n_cb,
+                         uint8_t **out_data, size_t *out_size)
+{
+    uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    uint32_t crc = 0;
+    int n_streams = 1;
+    int encode_on_cpu = !ctx->vulkan_transformer;
+    int ret;
+    if (!encode_on_cpu) {
+        /* Keep streams within the context when possible. The runtime lowers
+         * this request as needed for device limits; the header records the
+         * actual stream count. */
+        int requested = 1 + (n_frames - 1) / ctx->trf->n_ctx;
+        if (requested > 128) requested = 128;
+        ret = tsac_vk_normal_plan(ctx->backend_priv, ctx->trf, requested, 1, 1, &n_streams);
+        if (ret == TSAC_OK) {
+            if (n_streams != requested)
+                fprintf(stderr, "tsac-ng: limiting Vulkan Transformer to %d entropy streams (requested %d)\n",
+                        n_streams, requested);
+            ret = tsac_vk_normal_encode(ctx->backend_priv, indices, n_frames, n_cb,
+                                       ctx->trf, n_streams, &payload, &payload_len, &crc);
+        }
+        if (can_retry_transformer_on_cpu(ret)) {
+            fprintf(stderr, "tsac-ng: Vulkan Transformer encode unavailable (code %d), falling back to CPU Transformer\n",
+                    ret);
+            encode_on_cpu = 1;
+        }
+    }
+    if (encode_on_cpu) {
+        n_streams = 1;
+        ret = tsac_normal_encode(indices, n_frames, n_cb, ctx->trf,
+                                 &payload, &payload_len, &crc);
+    }
+    if (ret == TSAC_OK)
+        ret = txc_write_normal(hdr, n_frames, n_streams, payload, payload_len, crc,
+                               out_data, out_size);
+    free(payload);
+    return ret;
+}
+
+static int decode_normal(TSACContext *ctx, const TSCHeader *hdr,
+                         const uint8_t *payload, size_t payload_len,
+                         int n_streams, int n_ch_streams, uint32_t expected_crc,
+                         int **out_indices, int *out_frames)
+{
+    int gpu_first = ctx->vulkan_transformer && has_vulkan_backend(ctx);
+    if (gpu_first) {
+        int ret = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
+                                        (int)hdr->n_blocks, (int)hdr->n_codebooks,
+                                        n_streams, n_ch_streams, expected_crc, 1,
+                                        out_indices, out_frames);
+        if (ret == TSAC_ERR_CRC)
+            fprintf(stderr, "tsac-ng: Vulkan Transformer CRC mismatch, falling back to CPU Transformer\n");
+        else if (can_retry_transformer_on_cpu(ret))
+            fprintf(stderr, "tsac-ng: Vulkan Transformer decode unavailable (code %d), falling back to CPU Transformer\n",
+                    ret);
+        else
+            return ret;
+    }
+
+    int ret = tsac_normal_decode(payload, payload_len, ctx->trf,
+                                 (int)hdr->n_blocks, (int)hdr->n_codebooks,
+                                 n_streams, n_ch_streams, ctx->n_threads, expected_crc, 1,
+                                 out_indices, out_frames);
+    if (ret == TSAC_ERR_CRC && !gpu_first && has_vulkan_backend(ctx)) {
+        /* Preserve support for existing GPU-produced files. Do not accept
+         * the legacy result unless it passes the same index CRC check. */
+        fprintf(stderr, "tsac-ng: retrying legacy Vulkan Transformer after CPU CRC mismatch\n");
+        int legacy = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
+                                           (int)hdr->n_blocks, (int)hdr->n_codebooks,
+                                           n_streams, n_ch_streams, expected_crc, 1,
+                                           out_indices, out_frames);
+        if (legacy == TSAC_OK) {
+            fprintf(stderr, "tsac-ng: legacy Vulkan Transformer CRC verified\n");
+            return TSAC_OK;
+        }
+        if (legacy == TSAC_ERR_VK_DEVICE_LOST)
+            return legacy;
+        if (legacy != TSAC_ERR_CRC)
+            fprintf(stderr, "tsac-ng: legacy Vulkan Transformer retry failed (code %d)\n", legacy);
+    }
+    return ret;
+}
+
 /* Compress float32 PCM audio to TXC codebook indices. */
 int tsac_compress(TSACContext *ctx,
                   const float *pcm, int n_samples, int channels,
@@ -46,7 +138,7 @@ int tsac_compress(TSACContext *ctx,
                                   n_codebooks, hdr.block_len,
                                   &codebook_indices, &n_frames);
         if (ret != TSAC_OK) return ret;
-     } else if (ctx->backend == TSAC_BACKEND_VULKAN) {
+    } else if (ctx->backend == TSAC_BACKEND_VULKAN) {
         int ret = tsac_vk_encode(ctx->backend_priv, ctx->model,
                                  pcm, n_samples, channels,
                                  n_codebooks, hdr.block_len,
@@ -60,33 +152,9 @@ int tsac_compress(TSACContext *ctx,
         if (ret != TSAC_OK) return ret;
     }
 
-    int ret;
-    if (ctx->fast_mode) {
-        ret = txc_write(&hdr, codebook_indices, n_frames, out_data, out_size);
-    } else {
-        {
-            uint8_t *payload = NULL;
-            size_t payload_len = 0;
-            uint32_t crc = 0;
-            int n_streams = 1;
-            if (ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
-                n_streams = (n_frames + 1023) / 1024;
-                if (n_streams < 1) n_streams = 1;
-                if (n_streams > 128) n_streams = 128;
-                ret = tsac_vk_normal_encode(ctx->backend_priv, codebook_indices,
-                                            n_frames, n_codebooks, ctx->trf,
-                                            n_streams, &payload, &payload_len, &crc);
-            } else {
-                ret = tsac_normal_encode(codebook_indices, n_frames, n_codebooks,
-                                         ctx->trf, &payload, &payload_len, &crc);
-            }
-            if (ret == TSAC_OK) {
-                ret = txc_write_normal(&hdr, n_frames, n_streams, payload, payload_len, crc,
-                                       out_data, out_size);
-                free(payload);
-            }
-        }
-    }
+    int ret = ctx->fast_mode
+        ? txc_write(&hdr, codebook_indices, n_frames, out_data, out_size)
+        : encode_normal(ctx, &hdr, codebook_indices, n_frames, n_codebooks, out_data, out_size);
     free(codebook_indices);
 
     return ret;
@@ -124,26 +192,9 @@ int tsac_decompress(TSACContext *ctx,
     if (hdr.version >= 1) {
         ret = ensure_transformer_loaded(ctx, is_stereo_model);
         if (ret != TSAC_OK) return ret;
-        if (ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
-            ret = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
-                                        (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                        n_streams, n_ch_streams, expected_crc, 1,
-                                        &codebook_indices, &n_frames);
-            if (ret == TSAC_ERR_CRC) {
-                fprintf(stderr, "tsac-ng: Vulkan Transformer CRC mismatch, falling back to CPU Transformer\n");
-                ret = tsac_normal_decode(payload, payload_len, ctx->trf,
-                                         (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                         n_streams, n_ch_streams, ctx->n_threads,
-                                         expected_crc, 1,
-                                         &codebook_indices, &n_frames);
-            }
-        } else {
-            ret = tsac_normal_decode(payload, payload_len, ctx->trf,
-                                     (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                     n_streams, n_ch_streams, ctx->n_threads,
-                                     expected_crc, 1,
-                                     &codebook_indices, &n_frames);
-        }
+        ret = decode_normal(ctx, &hdr, payload, payload_len,
+                            n_streams, n_ch_streams, expected_crc,
+                            &codebook_indices, &n_frames);
         if (ret != TSAC_OK) return ret;
     } else {
         ret = txc_read(txc_data, txc_size, &hdr, &codebook_indices, &n_frames);

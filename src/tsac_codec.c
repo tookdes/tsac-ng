@@ -23,6 +23,7 @@ struct TSACContext {
     char            *trf_model_path;
     int              model_channels;
     int              fast_mode;
+    int              vulkan_transformer;
     DACModel        *model;
     TSACTransformer *trf;
     int              initialized;
@@ -34,6 +35,20 @@ struct TSACContext {
 void tsac_set_fast_mode(TSACContext *ctx, int fast)
 {
     if (ctx) ctx->fast_mode = fast ? 1 : 0;
+}
+
+static int has_vulkan_backend(const TSACContext *ctx)
+{
+    return ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv != NULL;
+}
+
+int tsac_set_vulkan_transformer(TSACContext *ctx, int enabled)
+{
+    if (!ctx || !ctx->initialized) return TSAC_ERR_PARAM;
+    if (enabled && !has_vulkan_backend(ctx))
+        return TSAC_ERR_VK_UNAVAILABLE;
+    ctx->vulkan_transformer = enabled != 0;
+    return TSAC_OK;
 }
 
 TSACContext *tsac_init(TSACBackend backend, int n_threads, const char *model_path)

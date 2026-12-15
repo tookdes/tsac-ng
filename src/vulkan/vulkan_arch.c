@@ -154,6 +154,7 @@ struct VkBackend {
     VkInstance               instance;
     VkPhysicalDevice         phys_dev;
     VkPhysicalDeviceMemoryProperties mem_props;
+    VkPhysicalDeviceLimits   limits;
     VkDevice                 device;
     VkQueue                  queue;
     VkCommandPool            pool;
@@ -918,6 +919,7 @@ int tsac_vk_init(void **priv) {
         }
     }
     b->phys_dev = devs[best_idx];
+    b->limits = best_props.limits;
     pfn_vkGetPhysicalDeviceMemoryProperties(b->phys_dev, &b->mem_props);
     fprintf(stderr, "[vk] GPU: %s\n", best_props.deviceName);
 
