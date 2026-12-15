@@ -47,6 +47,10 @@ float rc_vec_sum_f32(const float *p, size_t n);
 /* MPEG-2 CRC32 (poly 0x04C11DB7, non-reflected, init 0xFFFFFFFF, no final XOR) */
 uint32_t tsac_crc32(const uint8_t *data, size_t len, uint32_t crc);
 
+/* v1 CRC covers the decoded indices serialized as LE int32, independent of host. */
+uint32_t tsac_indices_crc32(const int *indices, size_t count);
+int tsac_check_indices_crc32(const int *indices, size_t count, uint32_t expected);
+
 /* ---- Range Decoder ---- */
 int  rc_decoder_init(RangeCoder *rc, const uint8_t *buf, size_t len);
 int  rc_decoder_direct_bit(RangeCoder *rc);

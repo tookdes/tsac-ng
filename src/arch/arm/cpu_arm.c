@@ -1,7 +1,7 @@
 /*
  * cpu_arm.c — ARM64 NEON/SVE CPU acceleration for TSAC.
- * Compile with: -O3 -mfpu=neon (or default for ARM64)
- * Runtime detection via getauxval(AT_HWCAP).
+ * Linux-only research prototype, excluded from codec builds. Its padding,
+ * bias and channel layout must pass scalar parity tests before use.
  */
 
 #include "cpu_arm.h"
@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <math.h>
 
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #include <arm_neon.h>
 
@@ -154,7 +154,7 @@ void snake_sve(float *o, const float *x, const float *a, int n, int C)
 }
 #endif /* __ARM_FEATURE_SVE */
 
-#else /* not ARM64 — stub */
+#else /* not Linux ARM64 — stub */
 int cpu_arch_init(void) { return -1; }
 const char *cpu_arch_name(void) { return "not ARM64"; }
 int cpu_arch_has_sve(void) { return 0; }

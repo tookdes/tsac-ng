@@ -1,5 +1,10 @@
 # tsac-ng Debugging Guide — Chain of Thought Records
 
+> **Historical research notes.** The commands, local files, numerical results and
+> implementation details below describe an earlier prototype. Some files were
+> never distributed. See the [current README](../README.md), [format](ARCHITECTURE.md)
+> and [validation guide](LOCAL_VALIDATION.md) for this build.
+
 This document records the step-by-step debugging journeys for the most
 challenging bugs. Each entry shows the thought process, wrong turns taken,
 and how the root cause was finally identified.

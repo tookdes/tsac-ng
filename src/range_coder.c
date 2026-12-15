@@ -1,18 +1,18 @@
 /*
  * range_coder.c — Exact TSAC range coder (decoder + encoder) and binary-tree symbol coder.
- * Verified bit-for-bit against TSAC/tsac.exe (arith.c, RVAs 0x2c8d0..0x2dd29).
+ * Conformance vectors in tests/test_codec.c pin the sum order, CRC and encoded bytes.
  */
 #include "range_coder.h"
 #include "tsac.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdio.h>
 
-#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX2__))
-#include <immintrin.h>
-#define RC_HAS_AVX2 1
-#else
-#define RC_HAS_AVX2 0
+/* Allow only the association below. Reordered sums can change one range
+ * split and therefore all subsequent decoded symbols. */
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST)
+#error "TSAC entropy coding requires precise floating-point semantics"
 #endif
 
 /* Exact balanced binary-tree float32 sum matching libnc.dll vec_sum_f32 @ 0x3a3c0 / 0x25c10 */
@@ -69,33 +69,48 @@ float rc_vec_sum_f32(const float *p, size_t n) {
 }
 
 /* MPEG-2 CRC32 (poly 0x04C11DB7, non-reflected, init 0xFFFFFFFF, no final XOR) */
-static uint32_t g_crc_table[256];
-static int g_crc_init = 0;
-
-static void init_crc_table(void) {
-    if (g_crc_init) return;
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i << 24;
-        for (int b = 0; b < 8; b++)
-            c = (c & 0x80000000U) ? ((c << 1) ^ 0x04C11DB7U) : (c << 1);
-        g_crc_table[i] = c;
-    }
-    g_crc_init = 1;
-}
+/* Immutable nibble table: independent codec contexts can start concurrently. */
+static const uint32_t crc4[16] = {
+    0x00000000U, 0x04C11DB7U, 0x09823B6EU, 0x0D4326D9U,
+    0x130476DCU, 0x17C56B6BU, 0x1A864DB2U, 0x1E475005U,
+    0x2608EDB8U, 0x22C9F00FU, 0x2F8AD6D6U, 0x2B4BCB61U,
+    0x350C9B64U, 0x31CD86D3U, 0x3C8EA00AU, 0x384FBDBDU
+};
 
 uint32_t tsac_crc32(const uint8_t *data, size_t len, uint32_t crc) {
-    init_crc_table();
     for (size_t i = 0; i < len; i++) {
-        uint8_t idx = (uint8_t)(crc >> 24) ^ data[i];
-        crc = (crc << 8) ^ g_crc_table[idx];
+        crc ^= (uint32_t)data[i] << 24;
+        crc = (crc << 4) ^ crc4[crc >> 28];
+        crc = (crc << 4) ^ crc4[crc >> 28];
     }
     return crc;
+}
+
+uint32_t tsac_indices_crc32(const int *indices, size_t count) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t v = (uint32_t)indices[i];
+        uint8_t bytes[4] = {(uint8_t)v, (uint8_t)(v >> 8),
+                            (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+        crc = tsac_crc32(bytes, sizeof(bytes), crc);
+    }
+    return crc;
+}
+
+int tsac_check_indices_crc32(const int *indices, size_t count, uint32_t expected) {
+    uint32_t actual = tsac_indices_crc32(indices, count);
+    if (actual == expected) return TSAC_OK;
+    fprintf(stderr, "tsac-ng: normal-mode CRC32 mismatch "
+                    "(computed=0x%08x expected=0x%08x)\n", actual, expected);
+    return TSAC_ERR_CRC;
 }
 
 /* ======================== Range Decoder ======================== */
 
 int rc_decoder_init(RangeCoder *rc, const uint8_t *buf, size_t len) {
     if (!rc || !buf) return TSAC_ERR_PARAM;
+    /* An arithmetic decoder may need implicit zero lookahead at the end;
+     * callers verify the decoded symbols with the mandatory v1 CRC. */
     rc->buf     = buf;
     rc->buf_len = len;
     rc->buf_pos = 0;
@@ -147,6 +162,16 @@ int rc_decoder_direct_bit(RangeCoder *rc) {
     return bit;
 }
 
+/* Keep encoder and decoder decisions identical, even when a rounded BF16
+ * subtree has no residual mass. Never pass NaN/infinity to lrintf. */
+static int split_freq(float p0, float total) {
+    if (!(total > 0.0f) || !(p0 > 0.0f)) return 1;
+    if (p0 >= total) return RC_MAX_FREQ;
+    int freq = (int)lrintf((p0 * 32768.0f) / total);
+    if (freq > RC_MAX_FREQ) return RC_MAX_FREQ;
+    return freq < 1 ? 1 : freq;
+}
+
 /* Binary-tree symbol decoder matching tsac.exe @ 0x2c9c0 */
 int rc_decode_sym_probs(RangeCoder *rc, const float *probs, int n_syms) {
     if (!rc || !probs || n_syms <= 0) return -1;
@@ -156,9 +181,7 @@ int rc_decode_sym_probs(RangeCoder *rc, const float *probs, int n_syms) {
     while (len > 1) {
         int half = len >> 1;
         float p0 = rc_vec_sum_f32(probs + pos, (size_t)half);
-        int freq = (int)lrintf((p0 * 32768.0f) / total);
-        if (freq > RC_MAX_FREQ) freq = RC_MAX_FREQ;
-        if (freq < 1)           freq = 1;
+        int freq = split_freq(p0, total);
         int bit = rc_decoder_get_freq(rc, (uint32_t)freq);
         if (bit) {
             total -= p0;
@@ -272,9 +295,7 @@ int rc_encode_sym_probs(RangeEncoder *re, const float *probs, int n_syms, int sy
     while (len > 1) {
         int half = len >> 1;
         float p0 = rc_vec_sum_f32(probs + pos, (size_t)half);
-        int freq = (int)lrintf((p0 * 32768.0f) / total);
-        if (freq > RC_MAX_FREQ) freq = RC_MAX_FREQ;
-        if (freq < 1)           freq = 1;
+        int freq = split_freq(p0, total);
         int bit = (sym >= pos + half) ? 1 : 0;
         int ret = rc_encoder_put_freq(re, (uint32_t)freq, bit);
         if (ret != TSAC_OK) return ret;

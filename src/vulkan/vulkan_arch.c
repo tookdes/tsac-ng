@@ -2,7 +2,7 @@
  * vulkan_arch.c — Vulkan Compute backend for tsac-ng (P1.1 + P2).
  *
  * Features:
- *   - Runtime dynamic loading of vulkan-1.dll (Windows) or libvulkan.so.1 (POSIX)
+ *   - Runtime dynamic loading of the Vulkan loader (Windows, Linux, macOS)
  *     with zero link-time SDK dependency.
  *   - Complete DAC decode and encode compute graphs on GPU (conv1d, convt1d, snake, add).
  *   - P2 VRAM residency: persistent DEVICE_LOCAL weight & alpha caches (VkDecCache / VkEncCache)
@@ -183,6 +183,10 @@ struct VkBackend {
 /* ================================================================ */
 
 #define VK_FUNC(name) static PFN_##name pfn_##name
+#ifdef __APPLE__
+VK_FUNC(vkEnumerateInstanceExtensionProperties);
+VK_FUNC(vkEnumerateDeviceExtensionProperties);
+#endif
 VK_FUNC(vkCreateInstance); VK_FUNC(vkDestroyInstance);
 VK_FUNC(vkEnumeratePhysicalDevices); VK_FUNC(vkGetPhysicalDeviceProperties);
 VK_FUNC(vkGetPhysicalDeviceMemoryProperties);
@@ -797,6 +801,31 @@ fail:
 /*  Init & Shutdown                                                 */
 /* ================================================================ */
 
+#ifdef __APPLE__
+/* MoltenVK via the Khronos loader requires portability enumeration;
+ * direct MoltenVK builds may not expose that instance extension. */
+static int vk_has_extension(VkPhysicalDevice device, const char *name) {
+    uint32_t count = 0;
+    VkResult res = device
+        ? pfn_vkEnumerateDeviceExtensionProperties(device, NULL, &count, NULL)
+        : pfn_vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
+    if (res != VK_SUCCESS || !count) return 0;
+    VkExtensionProperties *exts = calloc(count, sizeof(*exts));
+    if (!exts) return 0;
+    res = device
+        ? pfn_vkEnumerateDeviceExtensionProperties(device, NULL, &count, exts)
+        : pfn_vkEnumerateInstanceExtensionProperties(NULL, &count, exts);
+    int found = 0;
+    if (res == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!strcmp(exts[i].extensionName, name)) { found = 1; break; }
+        }
+    }
+    free(exts);
+    return found;
+}
+#endif
+
 int tsac_vk_init(void **priv) {
     if (!priv) return TSAC_ERR_PARAM;
     struct VkBackend *b = (struct VkBackend *)calloc(1, sizeof(*b));
@@ -805,6 +834,17 @@ int tsac_vk_init(void **priv) {
 #ifdef _WIN32
     b->lib = LoadLibraryA("vulkan-1.dll");
     if (!b->lib) { fprintf(stderr, "[vk] failed to load vulkan-1.dll\n"); goto fail; }
+#elif defined(__APPLE__)
+    const char *const loaders[] = {
+        "libvulkan.1.dylib", "libvulkan.dylib", "/opt/homebrew/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib", "/opt/homebrew/lib/libMoltenVK.dylib",
+        "@rpath/MoltenVK.framework/MoltenVK"
+    };
+    for (size_t i = 0; !b->lib && i < sizeof(loaders)/sizeof(loaders[0]); ++i)
+        b->lib = dlopen(loaders[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!b->lib) { fprintf(stderr, "[vk] failed to load Vulkan or MoltenVK\n"); goto fail; }
+    LOAD(vkEnumerateInstanceExtensionProperties);
+    LOAD(vkEnumerateDeviceExtensionProperties);
 #else
     b->lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!b->lib) b->lib = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
@@ -841,6 +881,14 @@ int tsac_vk_init(void **priv) {
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+#ifdef __APPLE__
+    const char *enumeration = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    if (vk_has_extension(VK_NULL_HANDLE, enumeration)) {
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = &enumeration;
+    }
+#endif
     if (pfn_vkCreateInstance(&ici, NULL, &b->instance) != VK_SUCCESS) {
         app.apiVersion = VK_API_VERSION_1_1;
         if (pfn_vkCreateInstance(&ici, NULL, &b->instance) != VK_SUCCESS) goto fail;
@@ -892,6 +940,15 @@ int tsac_vk_init(void **priv) {
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &dqci;
+#ifdef __APPLE__
+    /* The extension name macro is hidden by VK_ENABLE_BETA_EXTENSIONS in
+     * some SDKs. No beta types or functions are required to enable it. */
+    const char *subset = "VK_KHR_portability_subset";
+    if (vk_has_extension(b->phys_dev, subset)) {
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = &subset;
+    }
+#endif
     if (pfn_vkCreateDevice(b->phys_dev, &dci, NULL, &b->device) != VK_SUCCESS) goto fail;
     pfn_vkGetDeviceQueue(b->device, (uint32_t)qfi, 0, &b->queue);
 
@@ -968,13 +1025,20 @@ fail:
     return TSAC_ERR_BACKEND;
 }
 
+void tsac_vk_reset_models(void *priv) {
+    struct VkBackend *b = (struct VkBackend *)priv;
+    if (!b || !b->device) return;
+    /* DAC operations are synchronous; no weights are in flight on return. */
+    vk_free_dec_cache(b);
+    vk_free_enc_cache(b);
+}
+
 void tsac_vk_shutdown(void *priv) {
     if (!priv) return;
     struct VkBackend *b = (struct VkBackend *)priv;
 
     if (b->device) {
-        vk_free_dec_cache(b);
-        vk_free_enc_cache(b);
+        tsac_vk_reset_models(b);
         vk_buf_destroy(b, &b->dummy);
         vk_buf_destroy(b, &b->staging);
         for (int i = 0; i < 3; i++) vk_buf_destroy(b, &b->act[i]);

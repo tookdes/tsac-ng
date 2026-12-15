@@ -1,11 +1,13 @@
 /*
- * vulkan_trf.inc — 0-ULP bit-exact Vulkan Compute Normal-Mode Transformer Decoder.
+ * vulkan_trf.inc — Legacy Vulkan Compute Normal-Mode Transformer.
  *
+ * Driver floating-point behavior may differ. Only accept verified CRCs.
+ * The public encoder always uses the CPU entropy path.
  * Included at the bottom of vulkan_arch.c to reuse VkBackend, pfn_vk*, and buffer helpers.
  * Runs all B = n_streams * n_ch_streams streams in parallel on the GPU with:
  *   - 100% VRAM-resident BF8L weights, BF16 codebook embeddings, and packed BF16 KV caches
  *   - 1 vkQueueSubmit per temporal step (all 12 layers + barriers)
- *   - 1 vkQueueSubmit per codebook step (all 4 layers + proj_f + softmax + probs copy)
+ *   - 1 vkQueueSubmit per codebook step (all codebook layers + proj_f + softmax + probs copy)
  *   - Exact n_ctx (1024) KV-cache reset + n_ctx/4 (256) frame re-prefill with force_bf16_tile
  */
 #include "../tsac_transformer.h"
@@ -629,13 +631,20 @@ int tsac_vk_normal_decode(void *vk_priv,
     const TSACTransformer *tf = (const TSACTransformer *)tf_ptr;
     if (!b || !b->initialized || !compressed || !tf || !tf->loaded || !indices_out || !out_frames)
         return TSAC_ERR_PARAM;
-    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks || n_cb > TF_MAX_CB)
+    *indices_out = NULL;
+    *out_frames = 0;
+    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks ||
+        n_cb > tf->n_cb_embeds || n_cb > TF_MAX_CB)
         return TSAC_ERR_PARAM;
     if (tf->d_model != 512 || (tf->d_key != 64 && tf->d_key != 128) || tf->vocab_size != 1024)
         return TSAC_ERR_BACKEND;
 
     if (n_streams < 1) n_streams = 1;
     if (n_ch_streams < 1) n_ch_streams = 1;
+    if (n_streams > n_frames) n_streams = n_frames; /* trailing streams would be empty */
+    if (n_ch_streams > 127 || n_streams > UINT16_MAX ||
+        (size_t)n_frames > SIZE_MAX / sizeof(int) / n_cb / n_ch_streams)
+        return TSAC_ERR_FORMAT;
     int B = n_streams * n_ch_streams;
 
     fprintf(stderr, "[vk_trf_dec] frames=%d cb=%d streams=%d ch_streams=%d B=%d\n",
@@ -764,12 +773,9 @@ int tsac_vk_normal_decode(void *vk_priv,
         return decode_err;
     }
 
-    if (check_crc) {
-        uint32_t crc = tsac_crc32((const uint8_t *)all_idx, total_idx * sizeof(int32_t), 0xFFFFFFFFU);
-        if (crc != expected_crc) {
-            fprintf(stderr, "tsac-ng: warning: normal-mode CRC32 mismatch (computed=0x%08x expected=0x%08x)\n",
-                    crc, expected_crc);
-        }
+    if (check_crc && tsac_check_indices_crc32(all_idx, total_idx, expected_crc) != TSAC_OK) {
+        free(all_idx);
+        return TSAC_ERR_CRC;
     }
 
     *indices_out = all_idx;
@@ -790,7 +796,8 @@ int tsac_vk_normal_encode(void *vk_priv,
     const TSACTransformer *tf = (const TSACTransformer *)tf_ptr;
     if (!b || !b->initialized || !indices || !tf || !tf->loaded || !payload_out || !payload_len || !crc_out)
         return TSAC_ERR_PARAM;
-    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks || n_cb > TF_MAX_CB)
+    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks ||
+        n_cb > tf->n_cb_embeds || n_cb > TF_MAX_CB)
         return TSAC_ERR_PARAM;
     if (tf->d_model != 512 || (tf->d_key != 64 && tf->d_key != 128) || tf->vocab_size != 1024)
         return TSAC_ERR_BACKEND;
@@ -914,9 +921,7 @@ int tsac_vk_normal_encode(void *vk_priv,
         return encode_err;
     }
 
-    *crc_out = tsac_crc32((const uint8_t *)indices,
-                          (size_t)n_frames * n_cb * sizeof(int32_t),
-                          0xFFFFFFFFU);
+    *crc_out = tsac_indices_crc32(indices, (size_t)n_frames * n_cb);
     *payload_out = re.buf;
     *payload_len = re.buf_len;
     return TSAC_OK;

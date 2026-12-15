@@ -1,91 +1,90 @@
+/* File adapters. Report success only after buffered output reaches the OS. */
+static int close_output(FILE *f, int ret)
+{
+    if (ferror(f)) ret = TSAC_ERR_FILE;
+    if (fclose(f) != 0) ret = TSAC_ERR_FILE;
+    return ret;
+}
+
+static void report_bitrate(size_t bytes, int frames)
+{
+    if (frames > 0)
+        fprintf(stderr, "bitrate=%.2f kb/s\n", (double)bytes * 8.0 * TSAC_WAV_RATE / frames / 1000.0);
+}
+
+int tsac_compress_file(TSACContext *ctx, const char *in_wav, const char *out_txc, int n_codebooks)
+{
+    if (!ctx || !in_wav || !out_txc) return TSAC_ERR_PARAM;
+    FILE *f = fopen(in_wav, "rb");
+    if (!f) return TSAC_ERR_FILE;
     float *pcm = NULL;
-    int out_samples = 0;
-    int out_channels = 0;
-    ret = tsac_decompress(ctx, txc_data, (size_t)file_size, &pcm, &out_samples, &out_channels);
-    free(txc_data);
-    txc_data = NULL;
+    int frames = 0, channels = 0;
+    int ret = wav_read(f, &pcm, &frames, &channels);
+    fclose(f);
+    if (ret != TSAC_OK) return ret;
 
-    if (ret != TSAC_OK) {
-        return ret;
+    uint8_t *data = NULL;
+    size_t size = 0;
+    ret = tsac_compress(ctx, pcm, frames, channels, &data, &size, n_codebooks);
+    free(pcm);
+    if (ret != TSAC_OK) return ret;
+    FILE *fo = fopen(out_txc, "wb");
+    if (fo) {
+        if (fwrite(data, 1, size, fo) != size) ret = TSAC_ERR_FILE;
+        ret = close_output(fo, ret);
+    } else {
+        ret = TSAC_ERR_FILE;
     }
+    free(data);
+    if (ret == TSAC_OK) report_bitrate(size, frames);
+    return ret;
+}
 
-    /* Write WAV file with float PCM data (format 3 = IEEE float) */
-    FILE *fo = fopen(out_wav, "wb");
-    if (!fo) {
-        free(pcm);
+int tsac_decompress_file(TSACContext *ctx, const char *in_txc, const char *out_wav)
+{
+    if (!ctx || !in_txc || !out_wav) return TSAC_ERR_PARAM;
+    FILE *f = fopen(in_txc, "rb");
+    if (!f) return TSAC_ERR_FILE;
+    long length = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (length < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return TSAC_ERR_FILE; }
+    if (!length) { fclose(f); return TSAC_ERR_FORMAT; }
+    size_t size = (size_t)length;
+    uint8_t *data = (uint8_t *)malloc(size);
+    if (!data) { fclose(f); return TSAC_ERR_MEMORY; }
+    if (fread(data, 1, size, f) != size) {
+        free(data);
+        fclose(f);
         return TSAC_ERR_FILE;
     }
+    fclose(f);
 
-    uint32_t pcm_data_size = (uint32_t)(out_samples * out_channels * sizeof(float));
-    uint32_t riff_size = 36 + pcm_data_size;
-
-    uint8_t wav_hdr[44];
-    /* RIFF chunk */
-    memcpy(wav_hdr + 0, "RIFF", 4);
-    wav_hdr[4] = (uint8_t)(riff_size);
-    wav_hdr[5] = (uint8_t)(riff_size >> 8);
-    wav_hdr[6] = (uint8_t)(riff_size >> 16);
-    wav_hdr[7] = (uint8_t)(riff_size >> 24);
-    memcpy(wav_hdr + 8, "WAVE", 4);
-    /* fmt chunk */
-    memcpy(wav_hdr + 12, "fmt ", 4);
-    wav_hdr[16] = 16; /* fmt chunk size (little-endian) */
-    wav_hdr[17] = 0;
-    wav_hdr[18] = 0;
-    wav_hdr[19] = 0;
-    wav_hdr[20] = 3; /* format = IEEE float */
-    wav_hdr[21] = 0;
-    wav_hdr[22] = (uint8_t)out_channels;
-    wav_hdr[23] = 0;
-    wav_hdr[24] = (uint8_t)(sample_rate);
-    wav_hdr[25] = (uint8_t)(sample_rate >> 8);
-    wav_hdr[26] = (uint8_t)(sample_rate >> 16);
-    wav_hdr[27] = (uint8_t)(sample_rate >> 24);
-    uint32_t byte_rate = sample_rate * out_channels * sizeof(float);
-    wav_hdr[28] = (uint8_t)(byte_rate);
-    wav_hdr[29] = (uint8_t)(byte_rate >> 8);
-    wav_hdr[30] = (uint8_t)(byte_rate >> 16);
-    wav_hdr[31] = (uint8_t)(byte_rate >> 24);
-    uint16_t block_align = out_channels * sizeof(float);
-    wav_hdr[32] = (uint8_t)(block_align);
-    wav_hdr[33] = (uint8_t)(block_align >> 8);
-    wav_hdr[34] = 32; /* bits per sample */
-    wav_hdr[35] = 0;
-    /* data chunk */
-    memcpy(wav_hdr + 36, "data", 4);
-    wav_hdr[40] = (uint8_t)(pcm_data_size);
-    wav_hdr[41] = (uint8_t)(pcm_data_size >> 8);
-    wav_hdr[42] = (uint8_t)(pcm_data_size >> 16);
-    wav_hdr[43] = (uint8_t)(pcm_data_size >> 24);
-
-    if (fwrite(wav_hdr, 1, 44, fo) != 44) {
-        fclose(fo);
-        free(pcm);
-        return TSAC_ERR_FILE;
-    }
-
-    /* Write interleaved float PCM samples */
-    for (int i = 0; i < out_samples * out_channels; i++) {
-        uint32_t bits;
-        memcpy(&bits, &pcm[i], 4);
-        uint8_t b[4];
-        b[0] = (uint8_t)(bits);
-        b[1] = (uint8_t)(bits >> 8);
-        b[2] = (uint8_t)(bits >> 16);
-        b[3] = (uint8_t)(bits >> 24);
-        if (fwrite(b, 1, 4, fo) != 4) {
-            fclose(fo);
-            free(pcm);
-            return TSAC_ERR_FILE;
+    /* Reject a recording too large for classic RIFF before starting inference
+     * or opening/truncating the user's destination. */
+    TSCHeader hdr;
+    int ret = txc_parse_header(data, size, &hdr, NULL, NULL, NULL, NULL);
+    if (ret == TSAC_OK) {
+        unsigned streams = hdr.flags & 0x7fU;
+        unsigned channels = (hdr.flags & 0x80U ? 2u : 1u) * (streams ? streams : 1u);
+        if (!wav_fits_riff((uint64_t)hdr.n_blocks * hdr.block_len, channels)) {
+            fprintf(stderr, "tsac-ng: invalid length or WAV exceeds RIFF size limit\n");
+            ret = TSAC_ERR_FORMAT;
         }
     }
+    float *pcm = NULL;
+    int frames = 0, channels = 0;
+    if (ret == TSAC_OK)
+        ret = tsac_decompress(ctx, data, size, &pcm, &frames, &channels);
+    free(data);
+    if (ret != TSAC_OK) return ret;
 
-    fclose(fo);
+    FILE *fo = fopen(out_wav, "wb");
+    if (fo) {
+        ret = wav_write(fo, pcm, frames, channels);
+        ret = close_output(fo, ret);
+    } else {
+        ret = TSAC_ERR_FILE;
+    }
     free(pcm);
-
-    if (out_samples > 0 && sample_rate > 0) {
-        double duration = (double)out_samples / (double)sample_rate;
-        double bitrate = duration > 0.0 ? (double)file_size * 8.0 / duration / 1000.0 : 0.0;
-        double model_mb = 0.0;
-        if (ctx->model && ctx->model->tensors) {
-            for (int t = 0; t < ctx->model->n_tensors; t++)
+    if (ret == TSAC_OK) report_bitrate(size, frames);
+    return ret;
+}

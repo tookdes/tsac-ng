@@ -21,13 +21,19 @@ static void conv1d_parallel(void (*kern)(float*,const float*,const float*,const 
                             float *o, const float *x, const float *w, const float *b,
                             int T, int K, int Ci, int Co, int n_threads)
 {
-    if (n_threads <= 1 || Co < n_threads * 2) {
+    if (n_threads <= 1 || n_threads > Co / 2) {
         kern(o, x, w, b, T, K, Ci, Co);
         return;
     }
     int nt = (n_threads < Co) ? n_threads : Co;
     tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
     Conv1dJob *jobs = (Conv1dJob *)malloc((size_t)nt * sizeof(Conv1dJob));
+    if (!tid || !jobs) {
+        free(tid); free(jobs);
+        kern(o, x, w, b, T, K, Ci, Co);
+        return;
+    }
+    int launched = 0;
     int per = (Co + nt - 1) / nt;
     for (int t = 0; t < nt; t++) {
         jobs[t] = (Conv1dJob){
@@ -37,9 +43,9 @@ static void conv1d_parallel(void (*kern)(float*,const float*,const float*,const 
             .T = T, .K = K, .Ci = Ci, .Co = Co,
             .kernel = kern
         };
-        tsac_thread_create(&tid[t], conv1d_thread, &jobs[t]);
+        tsac_start_or_run(tid, &launched, conv1d_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    for (int t = 0; t < launched; t++) tsac_thread_join(tid[t]);
     free(tid);
     free(jobs);
 }
@@ -73,13 +79,19 @@ static void convt1d_parallel(void (*kern)(float*,const float*,const float*,int,i
                              int Ti, int To, int K, int Ci, int Co, int stride, int n_threads)
 {
     memset(o, 0, (size_t)Co * To * sizeof(float));
-    if (n_threads <= 1 || Co < n_threads * 2) {
+    if (n_threads <= 1 || n_threads > Co / 2) {
         kern(o, x, w, Ti, To, K, Ci, Co, stride);
         return;
     }
     int nt = (n_threads < Co) ? n_threads : Co;
     tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
     Convt1dJob *jobs = (Convt1dJob *)malloc((size_t)nt * sizeof(Convt1dJob));
+    if (!tid || !jobs) {
+        free(tid); free(jobs);
+        kern(o, x, w, Ti, To, K, Ci, Co, stride);
+        return;
+    }
+    int launched = 0;
     int per = (Co + nt - 1) / nt;
     for (int t = 0; t < nt; t++) {
         jobs[t] = (Convt1dJob){
@@ -89,9 +101,9 @@ static void convt1d_parallel(void (*kern)(float*,const float*,const float*,int,i
             .Ti = Ti, .To = To, .K = K, .Ci = Ci, .Co = Co, .stride = stride,
             .kernel = kern
         };
-        tsac_thread_create(&tid[t], convt1d_thread, &jobs[t]);
+        tsac_start_or_run(tid, &launched, convt1d_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    for (int t = 0; t < launched; t++) tsac_thread_join(tid[t]);
     free(tid);
     free(jobs);
 }
@@ -120,7 +132,7 @@ static void *snake_thread(void *arg) {
 
 /* Parallel snake activation: x + sin^2(alpha*x)/alpha per element in [C, T] layout. */
 static void snake_parallel(float *o, const float *x, const float *a, int n, int C, int n_threads) {
-    if (n_threads <= 1 || n < n_threads * 1024 || C <= 0) {
+    if (n_threads <= 1 || n_threads > n / 1024 || C <= 0) {
         snake_s(o, x, a, n, C);
         return;
     }
@@ -128,6 +140,12 @@ static void snake_parallel(float *o, const float *x, const float *a, int n, int 
     int T = n / C;
     tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
     SnakeJob *jobs = (SnakeJob *)malloc((size_t)nt * sizeof(SnakeJob));
+    if (!tid || !jobs) {
+        free(tid); free(jobs);
+        snake_s(o, x, a, n, C);
+        return;
+    }
+    int launched = 0;
     int per = (n + nt - 1) / nt;
     for (int t = 0; t < nt; t++) {
         jobs[t] = (SnakeJob){
@@ -135,9 +153,9 @@ static void snake_parallel(float *o, const float *x, const float *a, int n, int 
             .end   = (t + 1) * per < n ? (t + 1) * per : n,
             .o = o, .x = x, .a = a, .C = C, .T = T
         };
-        tsac_thread_create(&tid[t], snake_thread, &jobs[t]);
+        tsac_start_or_run(tid, &launched, snake_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    for (int t = 0; t < launched; t++) tsac_thread_join(tid[t]);
     free(tid);
     free(jobs);
 }
@@ -159,11 +177,17 @@ static void *add_thread(void *arg) {
 
 /* Parallel element-wise addition: o = x + y. */
 static void add_parallel(float *o, const float *x, const float *y, int n, int n_threads) {
-    if (n_threads <= 1 || n < n_threads * 2048) {
+    if (n_threads <= 1 || n_threads > n / 2048) {
         for (int i = 0; i < n; i++) o[i] = x[i] + y[i];
         return;
     }
     int nt = n_threads;
     tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
     AddJob *jobs = (AddJob *)malloc((size_t)nt * sizeof(AddJob));
+    if (!tid || !jobs) {
+        free(tid); free(jobs);
+        for (int i = 0; i < n; i++) o[i] = x[i] + y[i];
+        return;
+    }
+    int launched = 0;
     int per = (n + nt - 1) / nt;

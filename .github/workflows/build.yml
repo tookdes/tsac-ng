@@ -1,0 +1,53 @@
+name: Build and test
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            config: portable
+          - os: windows-latest
+            config: portable
+          - os: macos-latest
+            config: portable
+          - os: ubuntu-latest
+            config: vulkan
+            flags: -DUSE_VULKAN=ON -DTSAC_X86_AVX2=ON
+          - os: ubuntu-latest
+            config: missing-headers
+            flags: -DUSE_VULKAN=ON -DVulkan_INCLUDE_DIRS=/missing-vulkan-sdk
+    name: ${{ matrix.os }} / ${{ matrix.config }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Vulkan headers
+        if: matrix.config == 'vulkan'
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON ${{ matrix.flags }}
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Verify Vulkan selection without a GPU
+        if: matrix.config == 'vulkan' || matrix.config == 'missing-headers'
+        run: |
+          if [ "${{ matrix.config }}" = vulkan ]; then
+            test -f build/CMakeFiles/tsac-ng-lib.dir/src/vulkan/vulkan_arch.c.o
+          else
+            test -f build/CMakeFiles/tsac-ng-lib.dir/src/vulkan_stubs.c.o
+          fi
+      - name: Offline tests
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+      - name: Check staged installation
+        shell: bash
+        run: |
+          cmake --install build --prefix "$PWD/stage" --config Release
+          test -f stage/include/tsac.h
+          ./stage/bin/tsac-ng --help

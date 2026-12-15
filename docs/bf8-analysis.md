@@ -1,5 +1,10 @@
 # BF8 Dequant Analysis — Final Summary
 
+> **Historical research notes.** The commands, local files, numerical results and
+> implementation details below describe an earlier prototype. Some files were
+> never distributed. See the [current README](../README.md), [format](ARCHITECTURE.md)
+> and [validation guide](LOCAL_VALIDATION.md) for this build.
+
 ## The Problem
 Our `dequant_weights()` produces weight values that differ from libnc's `nc_convert` by up to 5000× per-element, resulting in 0.002 WAV correlation with the original tsac output.
 

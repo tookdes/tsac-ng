@@ -1,258 +1,146 @@
-/*
- * tsac-ng main — compatible with original tsac CLI.
- *
- * usage: tsac [options] c|d|t infile outfile
- *
- * Supported options (original tsac compat):
- *   --cuda / --hip / --vulkan / --llvm   GPU/accelerator backends
- *   -q n       n_codebooks (1-12 stereo, 1-9 mono, default=max)
- *   -T n       number of threads (default=1)
- *   -v         verbose mode
- *   -h         show help
- *   -s         separate channels (stereo as dual mono)
- *   -c n       force channel count
- *   -f         fast mode (no transformer)
- *   -m path    model filename
- *   -M path    transformer model filename
- *   --batch_size n   force batch size (default=auto)
- */
-
+/* tsac-ng command-line interface */
 #include "tsac.h"
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <io.h>
-struct option { const char *name; int has_arg; int *flag; int val; };
-#define no_argument       0
-#define required_argument 1
-static char *optarg = NULL;
-static int optind = 1;
-static int getopt_long(int argc, char *const argv[], const char *optstring,
-                       const struct option *longopts, int *longindex) {
-    if (optind >= argc) return -1;
-    const char *arg = argv[optind];
-    if (!arg || arg[0] != '-' || arg[1] == '\0') return -1;
-    if (strcmp(arg, "--") == 0) { optind++; return -1; }
-    if (arg[1] == '-') {
-        const char *name = arg + 2;
-        for (int i = 0; longopts && longopts[i].name; i++) {
-            size_t nlen = strlen(longopts[i].name);
-            if (strncmp(name, longopts[i].name, nlen) == 0 &&
-                (name[nlen] == '\0' || name[nlen] == '=')) {
-                if (longindex) *longindex = i;
-                optind++;
-                if (longopts[i].has_arg == required_argument) {
-                    if (name[nlen] == '=') optarg = (char *)(name + nlen + 1);
-                    else if (optind < argc) optarg = argv[optind++];
-                    else return '?';
-                }
-                return longopts[i].val;
-            }
-        }
-        optind++;
-        return '?';
-    }
-    char c = arg[1];
-    const char *p = strchr(optstring, c);
-    optind++;
-    if (!p) return '?';
-    if (p[1] == ':') {
-        if (arg[2] != '\0') optarg = (char *)(arg + 2);
-        else if (optind < argc) optarg = argv[optind++];
-        else return '?';
-    }
-    return (int)c;
-}
-#else
-#include <unistd.h>
-#include <getopt.h>
-#endif
+#include "main_helpers.inc"
 
 static void print_usage(const char *prog)
 {
     fprintf(stderr,
         "tsac-ng version %s\n"
-        "Very low bitrate audio compression (compatible with original tsac)\n"
-        "\n"
-        "usage: %s [options] c infile outfile     audio compression\n"
-        "                    d infile outfile     audio decompression\n"
-        "                    t infile outfile     audio compression then decompression\n"
-        "\n"
-        "Available options:\n"
-        "-h --help               show the help\n"
-        "--cuda                  enable CUDA support\n"
-        "--hip                   enable HIP/ROCm support\n"
-        "--vulkan                enable Vulkan compute support\n"
-        "--llvm                  enable LLVM JIT backend (experimental)\n"
-        "-T n                    number of threads (default=1)\n"
-        "-q --n_codebooks n      number of codebooks, which sets the quality\n"
-        "                        and bit rate (from 1 to 12 for joint stereo\n"
-        "                        otherwise from 1 to 9, default = max value)\n"
-        "-s --separate_channels  encode stereo as separate channels\n"
-        "-c --channels n         force the number of input channels\n"
-        "-f --fast               faster encoding and decoding\n"
-        "-m --model filename     model filename\n"
-        "-M --trf_model filename transformer model filename\n"
-        "--batch_size n          force the batch size (default=auto)\n"
-        "-v                      verbose mode\n"
-        "\n",
-        tsac_version(), prog);
+        "usage: %s [options] c|d|t infile outfile\n"
+        "  c    compress 44100 Hz mono/stereo WAV (PCM 8/16/24/32, float32)\n"
+        "  d    decompress TSAC/TXC to 44100 Hz float32 WAV\n"
+        "  t    compress then decompress\n\n"
+        "  --vulkan                request Vulkan DAC (default CPU)\n"
+        "  -T n                    CPU thread count (default 1)\n"
+        "  -q --n_codebooks n      encoder quality: 1-9 mono, 1-12 stereo (default max)\n"
+        "  -f --fast               skip Transformer when encoding; decode auto-detects\n"
+        "  -m --model path         matching DAC .bin file or model directory\n"
+        "  -M --trf_model path     Transformer file (default next to DAC)\n"
+        "  -v                      verbose mode\n"
+        "  -h --help               show help\n", tsac_version(), prog);
 }
 
-
-/* Find the first directory containing dac_stereo_q8.bin.
- * Searches common install locations including Termux paths. */
-/* Search common paths for the DAC model binary file. */
-static const char *find_model_dir_(void) {
-    static const char *search_paths[] = {
-        "TSAC",
-        "models/tsac",
-        "/usr/share/tsac",
-        "/usr/lib/tsac",
-        "/data/data/com.termux/files/usr/share/tsac",  /* Termux */
-        "/data/data/com.termux/files/home/develop/tsac-ng/models",
-        NULL
-    };
-    for (int i = 0; search_paths[i]; i++) {
-        char test[512];
-        snprintf(test, sizeof(test), "%s/dac_stereo_q8.bin", search_paths[i]);
-        FILE *f = fopen(test, "rb");
-        if (f) { if (fclose(f) != 0) {} return search_paths[i]; }
-    }
-    return "/usr/share/tsac";  /* fallback */
+static int positive_integer(const char *s, int max, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long n = strtol(s, &end, 10);
+    if (errno || !*s || *end || n < 1 || n > max) return 0;
+    *out = (int)n;
+    return 1;
 }
 
-
-
-/* Execute the requested command (compress/decompress/roundtrip).
- * Returns TSAC_OK on success, error code otherwise. */
-/* Execute compress/decompress/roundtrip based on command character. */
-static int execute_command(TSACContext *ctx, const char *cmd,
-                           const char *infile, const char *outfile,
-                           int n_codebooks, int verbose) {
-    int ret = 0;
-    if (cmd[0] == 'c') {
-        if (verbose) fprintf(stderr, "Compressing %s -> %s\n", infile, outfile);
-        ret = tsac_compress_file(ctx, infile, outfile, n_codebooks);
-    } else if (cmd[0] == 'd') {
-        if (verbose) fprintf(stderr, "Decompressing %s -> %s\n", infile, outfile);
-        ret = tsac_decompress_file(ctx, infile, outfile);
-    } else if (cmd[0] == 't') {
-        if (verbose) fprintf(stderr, "Round-trip test: %s -> (compress) -> (decompress) -> %s\n",
-                             infile, outfile);
+static int roundtrip(TSACContext *ctx, const char *infile, const char *outfile, int quality)
+{
 #ifdef _WIN32
-        char tmp_path[256] = "tsac_rt_tmp.tsac";
-        int tmp_fd = 0;
+    char dir[MAX_PATH + 1], path[MAX_PATH + 1];
+    DWORD len = GetTempPathA(sizeof(dir), dir);
+    /* uUnique == 0 creates and reserves a distinct file for this invocation. */
+    if (!len || len >= sizeof(dir) || !GetTempFileNameA(dir, "tsc", 0, path))
+        return TSAC_ERR_FILE;
 #else
-        char tmp_path[] = "/tmp/tsac_rt_XXXXXX";
-        int tmp_fd = mkstemp(tmp_path);
+    char path[] = "/tmp/tsac_rt_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return TSAC_ERR_FILE;
+    if (close(fd) != 0) { remove(path); return TSAC_ERR_FILE; }
 #endif
-#include "main_helpers.inc"
-            batch_size = (int)strtol(optarg, NULL, 10);
+    int ret = tsac_compress_file(ctx, infile, path, quality);
+    if (ret == TSAC_OK) ret = tsac_decompress_file(ctx, path, outfile);
+    if (remove(path) != 0) fprintf(stderr, "Warning: cannot remove temporary file '%s'\n", path);
+    return ret;
+}
+
+int main(int argc, char **argv)
+{
+    TSACBackend backend = TSAC_BACKEND_CPU;
+    int n_threads = 1, quality = 0, verbose = 0, fast = 0;
+    const char *model = NULL, *trf = NULL;
+    static const struct option long_opts[] = {
+        {"cuda", no_argument, 0, 0}, {"hip", no_argument, 0, 0},
+        {"vulkan", no_argument, 0, 0}, {"llvm", no_argument, 0, 0},
+        {"help", no_argument, 0, 'h'}, {"fast", no_argument, 0, 'f'},
+        {"n_codebooks", required_argument, 0, 'q'},
+        {"separate_channels", no_argument, 0, 's'},
+        {"channels", required_argument, 0, 'c'},
+        {"model", required_argument, 0, 'm'},
+        {"trf_model", required_argument, 0, 'M'},
+        {"batch_size", required_argument, 0, 1},
+        {0, 0, 0, 0}
+    };
+    int idx = 0, opt;
+    while ((opt = getopt_long(argc, argv, "+T:q:vhsc:fm:M:", long_opts, &idx)) != -1) {
+        switch (opt) {
+        case 0:
+            if (strcmp(long_opts[idx].name, "vulkan")) {
+                fprintf(stderr, "Error: --%s is unsupported; use CPU or --vulkan\n", long_opts[idx].name);
+                return 1;
+            }
+            backend = TSAC_BACKEND_VULKAN;
             break;
+        case 's': case 'c': case 1:
+            fprintf(stderr, "Error: %s is not supported by this build\n",
+                    opt == 's' ? "--separate_channels" : opt == 'c' ? "--channels" : "--batch_size");
+            return 1;
         case 'T':
-            n_threads = (int)strtol(optarg, NULL, 10);
-            if (n_threads < 1) n_threads = 1;
+            if (!positive_integer(optarg, INT_MAX, &n_threads)) {
+                fputs("Error: -T requires a positive thread count\n", stderr);
+                return 1;
+            }
             break;
         case 'q':
-            n_codebooks = (int)strtol(optarg, NULL, 10);
-            if (n_codebooks < 1) n_codebooks = 1;
-            if (n_codebooks > 12) n_codebooks = 12;
+            if (!positive_integer(optarg, 12, &quality)) {
+                fputs("Error: -q requires 1-9 mono or 1-12 stereo\n", stderr);
+                return 1;
+            }
             break;
-        case 'v':
-            verbose = 1;
-            break;
-        case 's':
-            separate_channels = 1;
-            break;
-        case 'c':
-            force_channels = (int)strtol(optarg, NULL, 10);
-            break;
-        case 'f':
-            fast_mode = 1;
-            break;
-        case 'm':
-            model_path = optarg;
-            break;
-        case 'M':
-            trf_model_path = optarg;
-            break;
-        case 'h':
-        default:
-            print_usage(argv[0]);
-            return (optc == 'h') ? 0 : 1;
+        case 'v': verbose = 1; break;
+        case 'f': fast = 1; break;
+        case 'm': model = optarg; break;
+        case 'M': trf = optarg; break;
+        default: print_usage(argv[0]); return opt == 'h' ? 0 : 1;
         }
     }
-
-    if (argc - optind < 3) {
-        fprintf(stderr, "Error: missing command or file arguments\n");
+    if (argc - optind != 3 || strlen(argv[optind]) != 1 || !strchr("cdt", argv[optind][0]) ||
+        (model && !*model) || (trf && !*trf)) {
         print_usage(argv[0]);
         return 1;
     }
-
-    const char *cmd     = argv[optind + 0];
-    const char *infile  = argv[optind + 1];
-    const char *outfile = argv[optind + 2];
-
-    if (strlen(cmd) != 1 || (cmd[0] != 'c' && cmd[0] != 'd' && cmd[0] != 't')) {
-        fprintf(stderr, "Error: unknown command '%s' (expected c, d, or t)\n", cmd);
+    char cmd = argv[optind][0];
+    const char *input = argv[optind + 1], *output = argv[optind + 2];
+    if (cmd == 'd' && quality) {
+        fputs("Error: -q only applies to encoding\n", stderr);
         return 1;
     }
-
-    /* Auto-detect conflicts */
-    int gpu_count = use_cuda + use_hip + use_vulkan + use_llvm;
-    if (gpu_count > 1) {
-        fprintf(stderr, "Error: --cuda, --hip, --vulkan, --llvm are mutually exclusive\n");
-        return 1;
-    }
-
-    TSACBackend backend = TSAC_BACKEND_CPU;
-    const char *backend_name = "CPU";
-    if (use_cuda)   { backend = TSAC_BACKEND_CUDA;   backend_name = "CUDA"; }
-    if (use_hip)    { backend = TSAC_BACKEND_HIP;    backend_name = "HIP"; }
-    if (use_vulkan) { backend = TSAC_BACKEND_VULKAN; backend_name = "Vulkan"; }
-    if (use_llvm)   { backend = TSAC_BACKEND_LLVM;   backend_name = "LLVM JIT"; }
-
-    /* Determine model directory */
-    const char *model_dir = find_model_dir_();
-
-
     if (verbose) {
-        fprintf(stderr, "TSAC-ng v%s\n", tsac_version());
-        fprintf(stderr, "Backend: %s\n", backend_name);
-        fprintf(stderr, "Threads: %d\n", n_threads);
-        fprintf(stderr, "Quality: %d codebooks\n", n_codebooks);
-        fprintf(stderr, "Model:   %s/dac_stereo_q8.bin\n", model_dir);
-        if (model_path)      fprintf(stderr, "Model file: %s\n", model_path);
-        if (trf_model_path)  fprintf(stderr, "TRF model:  %s\n", trf_model_path);
-        if (fast_mode)       fprintf(stderr, "Mode: fast (no transformer)\n");
-        if (separate_channels) fprintf(stderr, "Channels: separate\n");
-        if (force_channels)  fprintf(stderr, "Force channels: %d\n", force_channels);
-        if (batch_size)      fprintf(stderr, "Batch size: %d\n", batch_size);
+        fprintf(stderr, "tsac-ng v%s, requested backend: %s, CPU threads: %d\n",
+                tsac_version(), backend == TSAC_BACKEND_VULKAN ? "Vulkan" : "CPU", n_threads);
+        fprintf(stderr, "%c: %s -> %s\n", cmd, input, output);
+        if (model) fprintf(stderr, "DAC path: %s\n", model);
+        if (trf) fprintf(stderr, "Transformer path: %s\n", trf);
     }
-
-    TSACContext *ctx = tsac_init(backend, n_threads, model_path ? model_path : model_dir);
-    if (!ctx) {
-        fprintf(stderr, "Error: failed to initialize codec\n");
+    TSACContext *ctx = tsac_init(backend, n_threads, model);
+    if (!ctx) { fputs("Error: failed to initialize codec\n", stderr); return 1; }
+    tsac_set_fast_mode(ctx, fast);
+    int ret = trf ? tsac_set_trf_model(ctx, trf) : TSAC_OK;
+    if (ret == TSAC_OK) {
+        if (cmd == 'c') ret = tsac_compress_file(ctx, input, output, quality);
+        else if (cmd == 'd') ret = tsac_decompress_file(ctx, input, output);
+        else ret = roundtrip(ctx, input, output, quality);
+    }
+    tsac_free(ctx);
+    if (ret != TSAC_OK) {
+        const char *why = ret == TSAC_ERR_CRC ? "CRC mismatch; verify the file and models or try its original encoder build" :
+                          ret == TSAC_ERR_FILE ? "file read/write failed" :
+                          ret == TSAC_ERR_MODEL ? "missing or incompatible model" :
+                          ret == TSAC_ERR_FORMAT ? "unsupported or incomplete format" : "operation failed";
+        fprintf(stderr, "Error: %s (code %d)\n", why, ret);
         return 1;
     }
-
-    if (separate_channels)  fputs("Warning: --separate-channels not yet implemented\n", stderr);
-    if (force_channels)     fputs("Warning: --force-channels not yet implemented\n", stderr);
-    if (batch_size)         fputs("Warning: --batch-size not yet implemented\n", stderr);
-
-    tsac_set_fast_mode(ctx, fast_mode);
-    if (trf_model_path) tsac_set_trf_model(ctx, trf_model_path);
-
-    int ret = execute_command(ctx, cmd, infile, outfile, n_codebooks, verbose);
-
-    if (ret != TSAC_OK) {
-        fprintf(stderr, "Error: operation failed (code %d)\n", ret);
-    } else if (verbose) {
-        fprintf(stderr, "Success.\n");
-    }
-
-    tsac_free(ctx);
-    return (ret == TSAC_OK) ? 0 : 1;
+    if (verbose) fputs("Success.\n", stderr);
+    return 0;
 }

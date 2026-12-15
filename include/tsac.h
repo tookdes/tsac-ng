@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Version string */
-#define TSAC_NG_VERSION "0.1.0"
+#define TSAC_NG_VERSION "0.2.0"
 
 /* .txc container header (reconstructed from binary analysis) */
 /* Magic: FBAZ (0x5A414246) */
@@ -20,7 +20,7 @@ typedef struct {
     uint32_t block_len;     /* samples per encoded block */
     uint32_t n_blocks;      /* total blocks */
     uint32_t sample_rate;   /* 44100 typical */
-    uint32_t flags;         /* stereo=1, mono=0 */
+    uint32_t flags;         /* bit 7: joint stereo; bits 0..6: channel streams */
     uint32_t data_offset;   /* offset to encoded data */
 } TSCHeader;
 
@@ -52,13 +52,16 @@ typedef enum {
 #define TSAC_ERR_PARAM     -6
 #define TSAC_ERR_BACKEND   -7
 #define TSAC_ERR_INTERNAL  -8
+#define TSAC_ERR_CRC       -9 /* Normal-mode codebook checksum mismatch */
 
 /*
  * Create/destroy codec context.
  *
- * backend:  TSAC_BACKEND_CPU, TSAC_BACKEND_CUDA, or TSAC_BACKEND_HIP
- * n_threads: number of worker threads (0 = auto)
- * model_path: path to the .bin model file
+ * backend: TSAC_BACKEND_CPU or TSAC_BACKEND_VULKAN (CPU fallback on init failure).
+ *          CUDA, HIP and LLVM enum values are reserved for ABI compatibility.
+ * n_threads: worker count; non-positive selects one worker
+ * model_path: DAC .bin path or model directory. Directory/NULL defers loading
+ *             until the channel layout is known.
  *
  * Returns NULL on failure.
  */
@@ -74,14 +77,14 @@ int  tsac_set_trf_model(TSACContext *ctx, const char *trf_model_path);
 void tsac_free(TSACContext *ctx);
 
 /*
- * Compress raw PCM samples to .txc format.
+ * Compress 44.1 kHz raw PCM to normal TSAC or fast TXC.
  *
  * pcm:     interleaved float samples in [-1.0, 1.0]
  * n_samples: number of samples per channel
  * channels: 1 (mono) or 2 (stereo)
- * out_data:  on success, set to newly allocated buffer with .txc data
+ * out_data:  on success, set to a newly allocated TSAC or TXC buffer
  * out_size:  on success, size of output data
- * n_codebooks: number of RVQ codebooks (1-12, higher = better quality)
+ * n_codebooks: 1..9 mono or 1..12 stereo. Zero selects the maximum.
  *
  * Returns TSAC_OK on success, negative on error.
  * Caller must free out_data with tsac_free_buffer().
@@ -92,10 +95,10 @@ int tsac_compress(TSACContext *ctx,
                   int n_codebooks);
 
 /*
- * Decompress .txc data to raw PCM.
+ * Decompress TSAC or TXC data to raw PCM.
  *
- * txc_data:   pointer to .txc container data
- * txc_size:   size of txc_data
+ * txc_data:   pointer to TSAC or TXC container data
+ * txc_size:   byte size of txc_data
  * out_pcm:    on success, set to newly allocated float buffer
  * out_samples: on success, set to number of samples per channel
  * out_channels: on success, set to number of channels
@@ -108,12 +111,12 @@ int tsac_decompress(TSACContext *ctx,
                     float **out_pcm, int *out_samples, int *out_channels);
 
 /*
- * Compress a WAV file to .txc file.
+ * Compress 44.1 kHz mono/stereo WAV (8/16/24/32-bit integer or float32).
  */
 int tsac_compress_file(TSACContext *ctx, const char *in_wav, const char *out_txc, int n_codebooks);
 
 /*
- * Decompress a .txc file to WAV file.
+ * Decompress a TSAC or TXC file to float32 WAV.
  */
 int tsac_decompress_file(TSACContext *ctx, const char *in_txc, const char *out_wav);
 

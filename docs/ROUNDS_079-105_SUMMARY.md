@@ -1,5 +1,10 @@
 # Rounds 079-105 Summary
 
+> **Historical research notes.** The commands, local files, numerical results and
+> implementation details below describe an earlier prototype. Some files were
+> never distributed. See the [current README](../README.md), [format](ARCHITECTURE.md)
+> and [validation guide](LOCAL_VALIDATION.md) for this build.
+
 ## Overview
 27 rounds of deep reverse engineering of the tsac neural audio codec's BF8 dequant pipeline.
 

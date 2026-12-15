@@ -1,110 +1,58 @@
-# tsac-ng Architecture
+# tsac-ng architecture
 
-## Decoder Graph
+The command-line front end calls the same codec API as library users.
+`src/tsac_codec.c` and its included files handle model selection, backend
+routing and WAV I/O. A DAC model maps between PCM and a sequence of residual
+vector quantizer indices. Normal mode also needs the corresponding
+Transformer; fast mode packs indices directly. The decoder reconstructs a
+lossy waveform, not the exact original samples.
 
-```
-Input: codebook_indices[n_frames × n_codebooks]  (uint8, 0..255)
+## FBAZ byte layout used by this implementation
 
-Step 1 — RVQ Lookup:
-  For each codebook 0..n_cb-1:
-    Look up codebook[codebook_idx][1024] from quantizer.quantizers.X.codebook.weight
-    Add to feature vector [1024 × n_frames]
+Integers in the header are big-endian. The version, not the filename
+extension, selects the mode. See `src/txc_format.c` for the reader and writer.
 
-Step 2 — Decoder (7-layer DAC):
-  model.0: Conv1d(1024→1536, K=7)                    → [1536, n_frames]
+| Byte offset | Length | Meaning |
+|---|---:|---|
+| 0 | 4 | ASCII `FBAZ` |
+| 4 | 2 | Version: 0 fast, 1 normal |
+| 6 | 1 | Bit 7: mono (0) or joint stereo (1) model. Bits 0–6: channel stream count. |
+| 7 | 1 | Number of codebooks: 1–9 mono, 1–12 joint stereo |
 
-  Block 1 (1536→768, K=16, stride=2):
-    Snake(1536) → ConvTranspose1d → [768, n_frames×2]
-    ×3 inner: Snake(768)→Conv1d(768→768,K=7)→Snake(768)→Conv1d(768→768,K=1)
+This CLI encodes a single channel stream: the flags are `0x01` for mono and
+`0x81` for joint stereo. A channel stream is not a parallel entropy stream.
+The sample rate is fixed at 44,100 Hz; one block corresponds to **512 samples
+per channel**. The container does not store the input's exact final partial
+block length, so round-trip output can include padding.
 
-  Block 2 (768→384, K=16, stride=2):
-    Snake(768) → ConvTranspose1d → [384, n_frames×4]
-    ×3 inner: same pattern with 384 channels
+### Fast (v0)
 
-  Block 3 (384→192, K=8, stride=2):
-    Snake(384) → ConvTranspose1d → [192, n_frames×8]
-    ×3 inner: same pattern with 192 channels
+The payload begins at byte 8. Each index uses 10 bits, most significant bit
+first. The final byte can contain unused low bits. No Transformer, explicit
+frame count or trailing CRC is present. A successful fast decode is not an
+integrity test.
 
-  Block 4 (192→96, K=4, stride=2):
-    Snake(192) → ConvTranspose1d → [96, n_frames×16]
-    ×3 inner: same pattern with 96 channels
+### Normal (v1)
 
-  model.5: Snake(96)                                   → [96, n_frames×16]
+| Byte offset | Length | Meaning |
+|---|---:|---|
+| 8 | 4 | Number of blocks |
+| 12 | 2 | Parallel entropy streams |
+| 14 | variable | Range-coded payload |
+| Last 4 bytes | 4 | Big-endian CRC32 of the decoded indices |
 
-  model.6: Conv1d(96→2, K=7)                          → [2, n_frames×16]
+The CRC input is the index sequence represented as little-endian 32-bit
+integers (polynomial `0x04C11DB7`, initial value `0xFFFFFFFF`). It is not
+a checksum of the output WAV or a measure of the DAC's numerical accuracy.
 
-Output: PCM float [2, n_frames×16]  (stereo, interleaved or planar)
-```
+## Memory
 
-## Weight Storage
+The file API is not a streaming API. Estimate the decoded PCM allocation as
+`blocks × 512 × output_channels × sizeof(float)`. The compressed input,
+index buffers, model weights, workspaces and any GPU allocations are extra.
+Measure peak process memory and device memory separately.
 
-Model weights are stored in `.bin` container (magic 0x23f4aefb) with per-tensor
-headers (magic 0x23f4aefa). 322 tensors total.
+## References
 
-### BF8 Quantization
-
-Most convolution weights are BF8 quantized:
-- `weight_v`: uint8 values [0,255], stored in [Co,K,Ci] or [Ci,K,Co] layout
-- `weight_g`: float32 per-channel scales
-
-Dequantization: `w = g[channel] * ((int8_t)v - 128.0f) / 127.0f`
-
-### Storage Layout Detection
-
-Convolution weight storage order varies:
-- Conv1d layers: `[Ci, K, Co]` — bias dimension matches dim[2]
-- ConvTranspose1d layers: `[Co, K, Ci]` — bias dimension matches dim[0]
-
-Detection: compare bias->dims[0] against weight_v->dims[0] and dims[2].
-
-### Float32 Weights
-
-model.4.block.1 and model.6 use float32 (not BF8):
-- Detected by: `data_size == dims_product × 4`
-- No dequantization needed — direct copy
-
-## SIMD Architecture
-
-```
-get_ops()
-├── x86-64: CPUID → AVX-512F > AVX2 > AVX+FMA > scalar
-├── ARM64:   getauxval(HWCAP) → SVE > NEON > scalar
-├── RISC-V:  /proc/cpuinfo → RVV > scalar
-└── fallback: scalar C loops
-```
-
-Each SIMD level has 4 kernel variants (conv1d, conv_transpose1d, snake, add)
-compiled with `__attribute__((target(...)))` for multi-versioning.
-
-## GPU Backend Design
-
-### CUDA/HIP Pattern
-1. **Init**: Create device context, allocate scratch buffers
-2. **Upload** (lazy, on first decode): Dequantize all weights on CPU, copy to GPU
-3. **Decode**:
-   a. Upload codebook indices → GPU
-   b. RVQ lookup kernel
-   c. Decoder graph kernels (same as CPU but GPU-parallel)
-   d. Download PCM ← GPU
-4. **Shutdown**: Free all GPU allocations
-
-### Weight Format on GPU
-All weights stored as `[Co, Ci, K]` float32 — dequantized and transposed on CPU
-before upload. This matches the kernel access pattern `w[oc*Ci*K + ic*K + j]`.
-
-## .txc Container Format
-
-```
-Offset  Size  Description
-0       4     Magic "FBAZ" (ASCII)
-4       2     Version (BE u16)
-6       1     Flags (bit0 = stereo)
-7       1     n_codebooks (1-12)
-8       4     Parameter (BE u32)
-12      4     Parameter (BE u32)
-16+     var   Optional extended header
-?       var   uint8 codebook_indices[n_frames × n_codebooks]
-```
-
-Header end auto-detected by `find_header_end()`:
-first offset where `(file_size - offset) % n_codebooks == 0`.
+- [API](API.md), [CPU and Vulkan](GPU_BACKENDS.md), [model provenance](../THIRD_PARTY.md).
+- The old round reports and BF8 investigation describe experiments, not a format specification.

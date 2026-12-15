@@ -1,7 +1,7 @@
 /*
  * tsac_transformer.c — Standalone C11 + AVX2/FMA two-stage audiozip Transformer.
  *
- * Matches official TSAC/tsac.exe + libnc.dll:
+ * TSAC Transformer evaluation:
  *   - BF8L (gs=256) linear layers with dynamic BF16 -> BF8L activation quantization
  *   - int8 x int8 -> int32 per-256-group dot product (AVX2 accelerated, zero overflow)
  *   - BF16 RNE rounding at every operator boundary
@@ -15,6 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
+#include <limits.h>
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST)
+#error "TSAC Transformer probabilities require precise floating-point semantics"
+#endif
 #if defined(_MSC_VER)
 #pragma fp_contract(off)
 #endif
@@ -62,7 +67,11 @@ static int parse_json_int(const char *json, const char *key, int def_val) {
     if (!p) return def_val;
     p = strchr(p + strlen(pat), ':');
     if (!p) return def_val;
-    return atoi(p + 1);
+    char *end;
+    errno = 0;
+    long value = strtol(p + 1, &end, 10);
+    if (errno || end == p + 1 || value <= 0 || value > INT_MAX) return -1;
+    return (int)value;
 }
 
 /* ======================== Binary NC Loader ======================== */
@@ -95,10 +104,11 @@ static RawTensor *find_raw(RawTensor *arr, int n, const char *name) {
 }
 
 static int bind_linear(TfLinear *lin, RawTensor *arr, int n,
-                       const char *w_name, const char *b_name) {
+                       const char *w_name, const char *b_name, int in, int out) {
     RawTensor *tw = find_raw(arr, n, w_name);
-    if (!tw || !tw->bf8_vals || !tw->bf8_scales) {
-        fprintf(stderr, "tsac-ng: missing BF8L tensor '%s'\n", w_name);
+    if (!tw || !tw->bf8_vals || !tw->bf8_scales || tw->nc_type != 14 ||
+        tw->ndims != 2 || tw->dims[0] != (uint32_t)in || tw->dims[1] != (uint32_t)out) {
+        fprintf(stderr, "tsac-ng: missing or incompatible BF8L tensor '%s'\n", w_name);
         return TSAC_ERR_MODEL;
     }
     lin->in_dim   = (int)tw->dims[0];
@@ -109,8 +119,8 @@ static int bind_linear(TfLinear *lin, RawTensor *arr, int n,
     lin->bias     = NULL;
     if (b_name) {
         RawTensor *tb = find_raw(arr, n, b_name);
-        if (!tb || !tb->f32_data) {
-            fprintf(stderr, "tsac-ng: missing bias tensor '%s'\n", b_name);
+        if (!tb || !tb->f32_data || tb->ndims != 1 || tb->dims[0] != (uint32_t)out) {
+            fprintf(stderr, "tsac-ng: missing or incompatible bias tensor '%s'\n", b_name);
             return TSAC_ERR_MODEL;
         }
         lin->bias = tb->f32_data; tb->f32_data = NULL;
@@ -122,8 +132,9 @@ static int bind_ln(TfLayerNorm *ln, RawTensor *arr, int n,
                    const char *g_name, const char *b_name) {
     RawTensor *tg = find_raw(arr, n, g_name);
     RawTensor *tb = find_raw(arr, n, b_name);
-    if (!tg || !tb || !tg->f32_data || !tb->f32_data) {
-        fprintf(stderr, "tsac-ng: missing LayerNorm '%s'/'%s'\n", g_name, b_name);
+    if (!tg || !tb || !tg->f32_data || !tb->f32_data ||
+        tg->ndims != 1 || tb->ndims != 1 || tg->dims[0] != 512 || tb->dims[0] != 512) {
+        fprintf(stderr, "tsac-ng: missing or incompatible LayerNorm '%s'/'%s'\n", g_name, b_name);
         return TSAC_ERR_MODEL;
     }
     ln->g = tg->f32_data; tg->f32_data = NULL;
@@ -177,7 +188,16 @@ static int build_cb_embeds(TSACTransformer *tf, DACTensor *dac_t, int n_dac) {
         DACTensor *t_wv = find_dac_tensor(dac_t, n_dac, n_wv);
         DACTensor *t_wg = find_dac_tensor(dac_t, n_dac, n_wg);
         DACTensor *t_b  = find_dac_tensor(dac_t, n_dac, n_b);
-        if (!t_cb || !t_wv || !t_wg || !t_b) break;
+        /* Embeddings are read directly as F32, not generic quantized tensors. */
+        if (!t_cb || !t_wv || !t_wg || !t_b ||
+            t_cb->nc_type || t_wv->nc_type || t_wg->nc_type || t_b->nc_type ||
+            !t_cb->data || !t_wv->data || !t_wg->data || !t_b->data ||
+            t_cb->data_size != 1024 * 8 * 4 || t_wv->data_size != 1024 * 8 * 4 ||
+            t_wg->data_size != 1024 * 4 || t_b->data_size != 1024 * 4 ||
+            t_cb->ndims != 2 || t_cb->dims[0] != 8 || t_cb->dims[1] != 1024 ||
+            t_wv->ndims != 3 || t_wv->dims[0] != 8 ||
+            t_wv->dims[1] != 1 || t_wv->dims[2] != 1024)
+            break;
 
         const float *codebook = (const float *)t_cb->data; /* [1024, 8] */
         const float *wv       = (const float *)t_wv->data; /* [1024, 8] */
@@ -222,7 +242,7 @@ static int build_cb_embeds(TSACTransformer *tf, DACTensor *dac_t, int n_dac) {
     }
 
     free(w_buf);
-    if (tf->n_cb_embeds == 0) {
+    if (tf->n_cb_embeds != tf->n_codebooks) {
         fprintf(stderr, "tsac-ng: failed to build codebook embeddings from DAC model\n");
         return TSAC_ERR_MODEL;
     }
@@ -241,9 +261,9 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
         fprintf(stderr, "tsac-ng: cannot open transformer model '%s'\n", trf_path);
         return TSAC_ERR_FILE;
     }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return TSAC_ERR_FILE; }
     long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return TSAC_ERR_FILE; }
     if (fsize < 16) { fclose(f); return TSAC_ERR_FORMAT; }
 
     uint8_t *buf = (uint8_t *)malloc((size_t)fsize);
@@ -253,11 +273,15 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
     }
     fclose(f);
 
-    uint32_t hdr_len;
+    uint32_t magic, hdr_len;
+    memcpy(&magic, buf, 4);
     memcpy(&hdr_len, buf + 4, 4);
-    if (8 + hdr_len >= (uint32_t)fsize) { free(buf); return TSAC_ERR_FORMAT; }
+    if (magic != 0x23f4aefbU || !hdr_len || hdr_len >= (size_t)fsize - 8) {
+        free(buf);
+        return TSAC_ERR_FORMAT;
+    }
 
-    char *json = (char *)malloc(hdr_len + 1);
+    char *json = (char *)malloc((size_t)hdr_len + 1);
     if (!json) { free(buf); return TSAC_ERR_MEMORY; }
     memcpy(json, buf + 8, hdr_len);
     json[hdr_len] = '\0';
@@ -274,8 +298,13 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
     tf->n_cb_layer   = parse_json_int(json, "n_codebook_layer", 3);
     free(json);
 
-    if (tf->n_layer > TF_MAX_LAYERS || tf->n_cb_layer > TF_MAX_CB_LAYERS ||
-        tf->n_codebooks > TF_MAX_CB) {
+    /* Only the model geometry implemented by the kernels is supported. */
+    if (tf->n_layer < 1 || tf->n_layer > TF_MAX_LAYERS ||
+        tf->n_cb_layer < 1 || tf->n_cb_layer > TF_MAX_CB_LAYERS ||
+        tf->n_ctx != 1024 || tf->d_model != 512 || tf->d_inner != 2048 ||
+        (tf->d_key != 64 && tf->d_key != 128) || tf->n_head != 512 / tf->d_key ||
+        tf->codebook_dim != TF_CB_DIM || tf->vocab_size != TF_VOCAB ||
+        tf->n_codebooks < 1 || tf->n_codebooks > TF_MAX_CB) {
         free(buf);
         return TSAC_ERR_FORMAT;
     }
@@ -285,15 +314,18 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
     RawTensor *raw = (RawTensor *)calloc((size_t)cap, sizeof(RawTensor));
     if (!raw) { free(buf); return TSAC_ERR_MEMORY; }
 
+    int ret = TSAC_OK;
     size_t pos = 8 + (size_t)hdr_len;
-    while (pos + 16 <= (size_t)fsize) {
+    while (pos < (size_t)fsize) {
+        if ((size_t)fsize - pos < 16) goto bad_tensor;
         uint32_t f0, f1, nd, nl;
         memcpy(&f0, buf + pos +  0, 4);
         memcpy(&f1, buf + pos +  4, 4);
         memcpy(&nd, buf + pos +  8, 4);
         memcpy(&nl, buf + pos + 12, 4);
         pos += 16;
-        if (nd > 4 || pos + 4 * nd + nl > (size_t)fsize) break;
+        if (f0 != 0x23f4aefaU || !nd || nd > 2 || !nl || nl >= sizeof(raw->name) ||
+            4 * nd + nl > (size_t)fsize - pos) goto bad_tensor;
 
         if (n_raw >= cap) {
             cap *= 2;
@@ -308,74 +340,67 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
         for (uint32_t i = 0; i < nd; i++) {
             memcpy(&rt->dims[i], buf + pos, 4);
             pos += 4;
+            if (rt->dims[i] == 0 || rt->dims[i] > 2048) goto bad_tensor;
         }
-        size_t copy_nl = nl < sizeof(rt->name) - 1 ? nl : sizeof(rt->name) - 1;
-        memcpy(rt->name, buf + pos, copy_nl);
-        rt->name[copy_nl] = '\0';
+        memcpy(rt->name, buf + pos, nl);
+        rt->name[nl] = '\0';
         pos += nl;
 
         size_t d0 = nd >= 1 ? rt->dims[0] : 1;
         size_t d1 = nd >= 2 ? rt->dims[1] : 1;
-        size_t d2 = nd >= 3 ? rt->dims[2] : 1;
-        size_t nel = d0 * d1 * d2;
+        size_t nel = d0 * d1;
+        size_t remaining = (size_t)fsize - pos;
 
-        if (rt->nc_type == 0) {
-            /* F32 */
-            size_t nb = nel * 4;
-            rt->f32_data = (float *)malloc(nb);
-            if (!rt->f32_data) { free_raw_tensors(raw, n_raw); free(buf); return TSAC_ERR_MEMORY; }
-            memcpy(rt->f32_data, buf + pos, nb);
-            pos += nb;
-        } else if (rt->nc_type == 1) {
-            /* BF16 -> exact float32 */
-            size_t nb = nel * 2;
+        if (rt->nc_type == 0 || rt->nc_type == 1) {
+            size_t nb = nel * (rt->nc_type == 0 ? 4 : 2);
+            if (nb > remaining) goto bad_tensor;
             rt->f32_data = (float *)malloc(nel * sizeof(float));
-            if (!rt->f32_data) { free_raw_tensors(raw, n_raw); free(buf); return TSAC_ERR_MEMORY; }
-            const uint16_t *src16 = (const uint16_t *)(buf + pos);
-            for (size_t i = 0; i < nel; i++)
-                rt->f32_data[i] = bf16_u16_to_f32(src16[i]);
-            pos += nb;
-        } else if (rt->nc_type == 11 || rt->nc_type == 14) {
-            /* BF8 (gs=32) or BF8L (gs=256) */
-            size_t gs = (rt->nc_type == 11) ? 32 : 256;
-            size_t val_bytes = (nel + 255) & ~(size_t)255;
-            size_t d1_pad = (d1 + 7) & ~(size_t)7;
-            size_t n_g = d0 / gs;
-            size_t scale_bytes = d2 * n_g * d1_pad * 2;
-
-            rt->bf8_vals = (int8_t *)malloc(nel);
-            rt->bf8_scales = (float *)malloc(d2 * d1 * n_g * sizeof(float));
-            if (!rt->bf8_vals || !rt->bf8_scales) {
-                free_raw_tensors(raw, n_raw); free(buf); return TSAC_ERR_MEMORY;
-            }
-            memcpy(rt->bf8_vals, buf + pos, nel);
-            const uint16_t *sc16 = (const uint16_t *)(buf + pos + val_bytes);
-            /* Transpose scales from [d2, n_g, d1_pad] -> [d2, d1, n_g] */
-            for (size_t c = 0; c < d2; c++) {
-                for (size_t r = 0; r < d1; r++) {
-                    for (size_t g = 0; g < n_g; g++) {
-                        uint16_t h = sc16[(c * n_g + g) * d1_pad + r];
-                        rt->bf8_scales[(c * d1 + r) * n_g + g] = bf16_u16_to_f32(h);
-                    }
+            if (!rt->f32_data) goto no_memory;
+            if (rt->nc_type == 0) {
+                memcpy(rt->f32_data, buf + pos, nb);
+            } else {
+                for (size_t i = 0; i < nel; i++) {
+                    uint16_t h;
+                    memcpy(&h, buf + pos + i * 2, 2);
+                    rt->f32_data[i] = bf16_u16_to_f32(h);
                 }
             }
-            pos += val_bytes + scale_bytes;
+            pos += nb;
+        } else if (rt->nc_type == 14) {
+            /* Only BF8L (gs=256) is implemented by mm_bf8l. Tensor names
+             * precede the payload, so BF16 scales may be unaligned. */
+            if (nd != 2 || d0 % TF_BF8L_GS) goto bad_tensor;
+            size_t groups = d0 / TF_BF8L_GS;
+            size_t rows = (d1 + 7) & ~(size_t)7;
+            size_t scale_bytes = groups * rows * 2;
+            if (nel + scale_bytes > remaining) goto bad_tensor;
+            rt->bf8_vals = (int8_t *)malloc(nel);
+            rt->bf8_scales = (float *)malloc(d1 * groups * sizeof(float));
+            if (!rt->bf8_vals || !rt->bf8_scales) goto no_memory;
+            memcpy(rt->bf8_vals, buf + pos, nel);
+            for (size_t r = 0; r < d1; r++) {
+                for (size_t g = 0; g < groups; g++) {
+                    uint16_t h;
+                    memcpy(&h, buf + pos + nel + (g * rows + r) * 2, 2);
+                    rt->bf8_scales[r * groups + g] = bf16_u16_to_f32(h);
+                }
+            }
+            pos += nel + scale_bytes;
         } else {
-            fprintf(stderr, "tsac-ng: unsupported tensor type %u for '%s'\n", rt->nc_type, rt->name);
-            free_raw_tensors(raw, n_raw);
-            free(buf);
-            return TSAC_ERR_FORMAT;
+            goto bad_tensor;
         }
     }
     free(buf);
 
     /* Bind temporal stage tensors */
-    int ret = TSAC_OK;
-    ret = bind_linear(&tf->cb_proj, raw, n_raw, "cb_proj", NULL);
+    ret = bind_linear(&tf->cb_proj, raw, n_raw, "cb_proj", NULL, TF_CB_DIM, tf->d_model);
     if (ret != TSAC_OK) goto fail;
 
     RawTensor *t_rope = find_raw(raw, n_raw, "rotary_embed");
-    if (!t_rope || !t_rope->f32_data) { ret = TSAC_ERR_MODEL; goto fail; }
+    if (!t_rope || !t_rope->f32_data || t_rope->ndims != 2 ||
+        t_rope->dims[0] != (uint32_t)tf->d_key || t_rope->dims[1] != (uint32_t)tf->n_ctx) {
+        ret = TSAC_ERR_MODEL; goto fail;
+    }
     tf->rotary_embed = t_rope->f32_data; t_rope->f32_data = NULL;
 
     for (int l = 0; l < tf->n_layer; l++) {
@@ -383,24 +408,27 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
         snprintf(n1, sizeof(n1), "h%d/ln_1/g", l); snprintf(n2, sizeof(n2), "h%d/ln_1/b", l);
         if ((ret = bind_ln(&tf->layers[l].ln1, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "h%d/attn/c_attn/w", l); snprintf(n2, sizeof(n2), "h%d/attn/c_attn/b", l);
-        if ((ret = bind_linear(&tf->layers[l].c_attn, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->layers[l].c_attn, raw, n_raw, n1, n2, tf->d_model, 3 * tf->d_model)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "h%d/attn/c_proj/w", l); snprintf(n2, sizeof(n2), "h%d/attn/c_proj/b", l);
-        if ((ret = bind_linear(&tf->layers[l].c_proj, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->layers[l].c_proj, raw, n_raw, n1, n2, tf->d_model, tf->d_model)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "h%d/ln_2/g", l); snprintf(n2, sizeof(n2), "h%d/ln_2/b", l);
         if ((ret = bind_ln(&tf->layers[l].ln2, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "h%d/mlp/c_fc/w", l); snprintf(n2, sizeof(n2), "h%d/mlp/c_fc/b", l);
-        if ((ret = bind_linear(&tf->layers[l].c_fc, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->layers[l].c_fc, raw, n_raw, n1, n2, tf->d_model, tf->d_inner)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "h%d/mlp/c_proj/w", l); snprintf(n2, sizeof(n2), "h%d/mlp/c_proj/b", l);
-        if ((ret = bind_linear(&tf->layers[l].mlp_proj, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->layers[l].mlp_proj, raw, n_raw, n1, n2, tf->d_inner, tf->d_model)) != TSAC_OK) goto fail;
     }
     if ((ret = bind_ln(&tf->ln_f, raw, n_raw, "ln_f/g", "ln_f/b")) != TSAC_OK) goto fail;
 
     /* Bind codebook decoder stage tensors */
-    if ((ret = bind_linear(&tf->cb_dec_proj, raw, n_raw, "codebook_decoder.cb_proj", NULL)) != TSAC_OK)
+    if ((ret = bind_linear(&tf->cb_dec_proj, raw, n_raw, "codebook_decoder.cb_proj", NULL, TF_CB_DIM, tf->d_model)) != TSAC_OK)
         goto fail;
 
     RawTensor *t_wpe = find_raw(raw, n_raw, "codebook_decoder.wpe");
-    if (!t_wpe || !t_wpe->f32_data) { ret = TSAC_ERR_MODEL; goto fail; }
+    if (!t_wpe || !t_wpe->f32_data || t_wpe->ndims != 2 ||
+        t_wpe->dims[0] != (uint32_t)tf->d_model || t_wpe->dims[1] != (uint32_t)tf->n_codebooks) {
+        ret = TSAC_ERR_MODEL; goto fail;
+    }
     tf->cb_dec_wpe = t_wpe->f32_data; t_wpe->f32_data = NULL;
     for (int i = 0; i < tf->n_codebooks * tf->d_model; i++)
         tf->cb_dec_wpe[i] = bf16_rne(tf->cb_dec_wpe[i]);
@@ -412,23 +440,23 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
         if ((ret = bind_ln(&tf->cb_layers[l].ln1, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "codebook_decoder.h%d/attn/c_attn/w", l);
         snprintf(n2, sizeof(n2), "codebook_decoder.h%d/attn/c_attn/b", l);
-        if ((ret = bind_linear(&tf->cb_layers[l].c_attn, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->cb_layers[l].c_attn, raw, n_raw, n1, n2, tf->d_model, 3 * tf->d_model)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "codebook_decoder.h%d/attn/c_proj/w", l);
         snprintf(n2, sizeof(n2), "codebook_decoder.h%d/attn/c_proj/b", l);
-        if ((ret = bind_linear(&tf->cb_layers[l].c_proj, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->cb_layers[l].c_proj, raw, n_raw, n1, n2, tf->d_model, tf->d_model)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "codebook_decoder.h%d/ln_2/g", l);
         snprintf(n2, sizeof(n2), "codebook_decoder.h%d/ln_2/b", l);
         if ((ret = bind_ln(&tf->cb_layers[l].ln2, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "codebook_decoder.h%d/mlp/c_fc/w", l);
         snprintf(n2, sizeof(n2), "codebook_decoder.h%d/mlp/c_fc/b", l);
-        if ((ret = bind_linear(&tf->cb_layers[l].c_fc, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->cb_layers[l].c_fc, raw, n_raw, n1, n2, tf->d_model, tf->d_inner)) != TSAC_OK) goto fail;
         snprintf(n1, sizeof(n1), "codebook_decoder.h%d/mlp/c_proj/w", l);
         snprintf(n2, sizeof(n2), "codebook_decoder.h%d/mlp/c_proj/b", l);
-        if ((ret = bind_linear(&tf->cb_layers[l].mlp_proj, raw, n_raw, n1, n2)) != TSAC_OK) goto fail;
+        if ((ret = bind_linear(&tf->cb_layers[l].mlp_proj, raw, n_raw, n1, n2, tf->d_inner, tf->d_model)) != TSAC_OK) goto fail;
     }
     if ((ret = bind_ln(&tf->cb_ln_f, raw, n_raw,
                        "codebook_decoder.ln_f/g", "codebook_decoder.ln_f/b")) != TSAC_OK) goto fail;
-    if ((ret = bind_linear(&tf->proj_f, raw, n_raw, "proj_f/w", "proj_f/b")) != TSAC_OK) goto fail;
+    if ((ret = bind_linear(&tf->proj_f, raw, n_raw, "proj_f/w", "proj_f/b", tf->d_model, TF_VOCAB)) != TSAC_OK) goto fail;
 
     free_raw_tensors(raw, n_raw);
     raw = NULL;
@@ -456,6 +484,13 @@ int tsac_transformer_load_file(TSACTransformer *tf, const char *trf_path,
     tf->t_pos  = 0;
     return TSAC_OK;
 
+bad_tensor:
+    free(buf);
+    ret = TSAC_ERR_FORMAT;
+    goto fail;
+no_memory:
+    free(buf);
+    ret = TSAC_ERR_MEMORY;
 fail:
     free_raw_tensors(raw, n_raw);
     tsac_transformer_free(tf);

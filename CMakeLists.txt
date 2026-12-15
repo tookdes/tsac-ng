@@ -1,56 +1,84 @@
 cmake_minimum_required(VERSION 3.20)
-project(tsac-ng VERSION 0.2.0 LANGUAGES C CXX)
 
-# ============================================================
-# Architecture detection
-# ============================================================
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    set(ARCH_ARM64 ON)
-    if(NOT MSVC)
-        add_compile_options(-O3 -ffast-math -march=armv8-a+simd)
-    endif()
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
-    set(ARCH_RISCV ON)
-    if(NOT MSVC)
-        add_compile_options(-O3)
-    endif()
-else()
-    set(ARCH_X86_64 ON)
-    if(MSVC)
-        add_compile_options(/O2 /arch:AVX2 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
-    else()
-        add_compile_options(-O3 -ffast-math -mavx2 -mfma)
-    endif()
-endif()
+# Keep the installed header, shared-library version and CLI in sync.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS include/tsac.h)
+file(STRINGS include/tsac.h version_line REGEX "^#define TSAC_NG_VERSION ")
+string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" tsac_version "${version_line}")
+project(tsac-ng VERSION "${tsac_version}" LANGUAGES C)
 
-# ============================================================
-# Options
-# ============================================================
-option(USE_CUDA   "Enable NVIDIA CUDA backend"   OFF)
-option(USE_HIP    "Enable AMD ROCm/HIP backend"  OFF)
-option(USE_VULKAN "Enable Vulkan compute backend" OFF)
-option(USE_LLVM   "Enable LLVM JIT backend (experimental)" OFF)
+include(GNUInstallDirs)
+include(CTest)
+find_package(Threads REQUIRED)
 
-# ============================================================
-# Compile flags
-# ============================================================
+option(TSAC_X86_AVX2 "Require AVX2 and FMA on every target CPU" OFF)
+option(USE_VULKAN "Build the dynamically loaded Vulkan backend when headers exist" OFF)
+
+# Do not advertise incomplete research backends or silently run them on CPU.
+foreach(backend CUDA HIP LLVM)
+    if(USE_${backend})
+        message(FATAL_ERROR
+            "USE_${backend}=ON is unsupported: the experimental sources are not "
+            "a working codec backend. Use the CPU build or -DUSE_VULKAN=ON.")
+    endif()
+endforeach()
+
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-if(WIN32)
-    set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
-endif()
+set(CMAKE_C_STANDARD_REQUIRED ON)
 if(MSVC)
-    add_compile_options(/W3 /wd4244 /wd4267 /wd4996 /wd4305)
-else()
-    add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    add_compile_options(/W3 /utf-8 /fp:strict)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    # Probability rounding affects the bitstream. Keep explicit fmaf calls,
+    # but do not let the compiler contract or reassociate other operations.
+    add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-fast-math -ffp-contract=off)
+endif()
+set(tsac_x86_pattern "^(x86_64|AMD64|amd64|x64|i[3-6]86)$")
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "${tsac_x86_pattern}")
+    # Some cross toolchains accept __builtin_cpu_supports but lack its
+    # runtime symbols. Probe at link time, never by running a target binary.
+    include(CheckCSourceCompiles)
+    check_c_source_compiles([=[
+        int main(void) {
+            return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+        }
+    ]=] TSAC_HAS_CPU_SUPPORTS)
+    if(NOT TSAC_HAS_CPU_SUPPORTS)
+        add_compile_definitions(TSAC_SCALAR_ONLY)
+    endif()
+endif()
+if(TSAC_X86_AVX2)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${tsac_x86_pattern}")
+        message(FATAL_ERROR "TSAC_X86_AVX2 requires an x86 target")
+    endif()
+    if(MSVC)
+        add_compile_options(/arch:AVX2)
+    else()
+        add_compile_options(-mavx2 -mfma)
+    endif()
 endif()
 
-# ============================================================
-# Sources — common to all backends
-# ============================================================
-set(TSAC_SOURCES
-    src/main.c
+set(TSAC_HAVE_VULKAN OFF)
+if(USE_VULKAN)
+    find_path(Vulkan_INCLUDE_DIRS vulkan/vulkan.h
+        HINTS "$ENV{VULKAN_SDK}/Include" "$ENV{VULKAN_SDK}/include"
+              "$ENV{ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include")
+    if(EXISTS "${Vulkan_INCLUDE_DIRS}/vulkan/vulkan.h")
+        set(TSAC_HAVE_VULKAN ON)
+        if(WIN32 AND EXISTS "${Vulkan_INCLUDE_DIRS}/android")
+            # Do not put the NDK's libc headers on the Windows include path.
+            file(COPY "${Vulkan_INCLUDE_DIRS}/vulkan" DESTINATION "${CMAKE_BINARY_DIR}/vk_inc")
+            if(EXISTS "${Vulkan_INCLUDE_DIRS}/vk_video")
+                file(COPY "${Vulkan_INCLUDE_DIRS}/vk_video" DESTINATION "${CMAKE_BINARY_DIR}/vk_inc")
+            endif()
+            set(Vulkan_INCLUDE_DIRS "${CMAKE_BINARY_DIR}/vk_inc")
+        endif()
+    else()
+        message(WARNING "vulkan/vulkan.h not found; building CPU-only. Install Vulkan headers or set Vulkan_INCLUDE_DIRS.")
+    endif()
+endif()
+message(STATUS "tsac-ng ${PROJECT_VERSION}: Vulkan=${TSAC_HAVE_VULKAN}, require AVX2+FMA=${TSAC_X86_AVX2}")
+
+add_library(tsac-ng-lib SHARED
     src/tsac_codec.c
     src/tsac_transformer.c
     src/tsac_normal_decode.c
@@ -59,176 +87,85 @@ set(TSAC_SOURCES
     src/model_loader.c
     src/cpu_decoder.c
     src/range_coder.c
+    src/cuda_stubs.c
+    src/hip_stubs.c
+    src/llvm_stubs.c
 )
-
-# Architecture-specific CPU sources
-if(ARCH_ARM64)
-    list(APPEND TSAC_SOURCES src/arch/arm/cpu_arm.c)
-elseif(ARCH_RISCV)
-    list(APPEND TSAC_SOURCES src/arch/riscv/cpu_riscv.c)
-endif()
-
-# Backend stubs (when GPU backend is disabled)
-if(NOT USE_CUDA)
-    list(APPEND TSAC_SOURCES src/cuda_stubs.c)
-endif()
-if(NOT USE_HIP)
-    list(APPEND TSAC_SOURCES src/hip_stubs.c)
-endif()
-if(NOT USE_VULKAN)
-    list(APPEND TSAC_SOURCES src/vulkan_stubs.c)
-endif()
-if(NOT USE_LLVM)
-    list(APPEND TSAC_SOURCES src/llvm_stubs.c)
-endif()
-
-set(TSAC_HEADERS
-    include/tsac.h
-    include/libnc_arch.h
-    src/tsac_codec.h
-    src/txc_format.h
-    src/dac_model.h
-    src/model_loader.h
-    src/range_coder.h
-    src/cuda/nc_kernels.h
-)
-
-# ============================================================
-# CUDA backend
-# ============================================================
-if(USE_CUDA)
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
-    set(CMAKE_CUDA_ARCHITECTURES "89" CACHE STRING "CUDA architectures")
-
-    list(APPEND TSAC_SOURCES
-        src/cuda/cuda_kernels.cu
-        src/cuda/cuda_backend.cu
-    )
-
-    add_compile_definitions(USE_CUDA)
-    message(STATUS "CUDA: ${CUDAToolkit_ROOT}")
-endif()
-
-# ============================================================
-# HIP/ROCm backend
-# ============================================================
-if(USE_HIP)
-    enable_language(HIP)
-    set(HIP_PATH "/opt/rocm" CACHE PATH "HIP installation path")
-    list(APPEND CMAKE_MODULE_PATH "${HIP_PATH}/lib/cmake/hip")
-    find_package(hip REQUIRED)
-
-    set(HIP_SOURCE
-        hip/hip_arch.hip.cpp
-        hip/hip_kernels.hip.cpp
-        hip/dac_decoder.hip.cpp
-    )
-    list(APPEND TSAC_SOURCES ${HIP_SOURCE})
-    add_compile_definitions(USE_HIP)
-
-    set_source_files_properties(${HIP_SOURCE} PROPERTIES LANGUAGE HIP)
-
-    set(CMAKE_HIP_ARCHITECTURES "gfx1036" CACHE STRING "HIP architectures")
-
-    message(STATUS "HIP: ${HIP_PATH}")
-endif()
-
-# ============================================================
-# Vulkan compute backend
-# ============================================================
-if(USE_VULKAN)
-    # Vulkan headers only (no lib linkage — loaded via dlopen at runtime)
-    find_path(Vulkan_INCLUDE_DIRS vulkan/vulkan.h PATHS
-              "$ENV{VULKAN_SDK}/Include"
-              "$ENV{ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include"
-              /usr/include /usr/local/include /usr/aarch64-linux-gnu/include
-              NO_DEFAULT_PATH)
-    if(NOT Vulkan_INCLUDE_DIRS)
-        find_path(Vulkan_INCLUDE_DIRS vulkan/vulkan.h)
-    endif()
-    if(NOT Vulkan_INCLUDE_DIRS)
-        message(WARNING "vulkan.h not found — USE_VULKAN will not include vulkan backend")
-    else()
-        if(WIN32 AND EXISTS "${Vulkan_INCLUDE_DIRS}/android")
-            file(COPY "${Vulkan_INCLUDE_DIRS}/vulkan" "${Vulkan_INCLUDE_DIRS}/vk_video" DESTINATION "${CMAKE_BINARY_DIR}/vk_inc")
-            set(Vulkan_INCLUDE_DIRS "${CMAKE_BINARY_DIR}/vk_inc")
-        endif()
-        list(APPEND TSAC_SOURCES src/vulkan/vulkan_arch.c)
-        add_compile_definitions(USE_VULKAN)
-    endif()
-
-    message(STATUS "Vulkan: ${Vulkan_INCLUDE_DIRS}")
-endif()
-
-# ============================================================
-# LLVM JIT backend (experimental)
-# ============================================================
-if(USE_LLVM)
-    find_package(LLVM REQUIRED CONFIG)
-    list(APPEND TSAC_SOURCES src/llvm/llvm_backend.c)
-    add_compile_definitions(USE_LLVM)
-    message(STATUS "LLVM: ${LLVM_DIR}")
-endif()
-
-# ============================================================
-# Targets
-# ============================================================
-# Shared library
-add_library(tsac-ng-lib SHARED ${TSAC_SOURCES} ${TSAC_HEADERS})
 target_include_directories(tsac-ng-lib
     PUBLIC  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:include>
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
-)
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE src src/vulkan)
+target_link_libraries(tsac-ng-lib PRIVATE Threads::Threads)
 if(NOT WIN32)
-    target_link_libraries(tsac-ng-lib PRIVATE dl pthread m)
+    target_link_libraries(tsac-ng-lib PRIVATE m)
 endif()
-
-if(LIBNC_LIBRARY)
-    target_link_libraries(tsac-ng-lib PRIVATE ${LIBNC_LIBRARY})
+if(TSAC_HAVE_VULKAN)
+    target_sources(tsac-ng-lib PRIVATE src/vulkan/vulkan_arch.c)
+    target_include_directories(tsac-ng-lib PRIVATE "${Vulkan_INCLUDE_DIRS}")
+    target_compile_definitions(tsac-ng-lib PRIVATE USE_VULKAN)
+    target_link_libraries(tsac-ng-lib PRIVATE ${CMAKE_DL_LIBS})
+else()
+    target_sources(tsac-ng-lib PRIVATE src/vulkan_stubs.c)
 endif()
-if(USE_CUDA)
-    target_include_directories(tsac-ng-lib PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-    target_link_libraries(tsac-ng-lib PRIVATE CUDA::cudart)
-    set_property(TARGET tsac-ng-lib PROPERTY CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-endif()
-if(USE_HIP)
-    target_include_directories(tsac-ng-lib PRIVATE ${HIP_INCLUDE_DIRS})
-    target_link_libraries(tsac-ng-lib PRIVATE hip::host)
-    set_property(TARGET tsac-ng-lib PROPERTY HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
-endif()
-if(USE_VULKAN)
-    target_include_directories(tsac-ng-lib PRIVATE ${Vulkan_INCLUDE_DIRS})
-    # No libvulkan linkage — loaded at runtime via dlopen
-endif()
-if(USE_LLVM)
-    target_include_directories(tsac-ng-lib PRIVATE ${LLVM_INCLUDE_DIRS})
-    target_link_libraries(tsac-ng-lib PRIVATE LLVM)
-endif()
-
 set_target_properties(tsac-ng-lib PROPERTIES
-    VERSION ${PROJECT_VERSION}
-    SOVERSION 0
+    VERSION "${PROJECT_VERSION}"
+    SOVERSION "${PROJECT_VERSION_MAJOR}"
     OUTPUT_NAME tsac-ng
-)
+    PDB_NAME tsac-ng-lib
+    WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
-# Executable
 add_executable(tsac-ng src/main.c)
 target_link_libraries(tsac-ng PRIVATE tsac-ng-lib)
-
-# ============================================================
-# Cross-compilation support
-# ============================================================
-# ARM64: cmake -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-arm64.cmake ..
-# RISC-V: cmake -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-riscv64.cmake ..
-
-if(ARCH_ARM64)
-    message(STATUS "Target: ARM64 NEON")
-elseif(ARCH_RISCV)
-    message(STATUS "Target: RISC-V (experimental)")
-else()
-    message(STATUS "Target: x86-64 AVX+FMA baseline")
+if(TSAC_HAVE_VULKAN)
+    target_compile_definitions(tsac-ng PRIVATE USE_VULKAN)
 endif()
-message(STATUS "Backends: CPU (baseline) ${USE_CUDA}${USE_HIP}${USE_VULKAN}")
+
+# Permit running the installed CLI directly from a relocatable staging tree.
+if(UNIX)
+    file(RELATIVE_PATH lib_from_bin "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+    if(APPLE)
+        set_target_properties(tsac-ng PROPERTIES INSTALL_RPATH "@loader_path/${lib_from_bin}")
+    else()
+        set_target_properties(tsac-ng PROPERTIES INSTALL_RPATH "$ORIGIN/${lib_from_bin}")
+    endif()
+endif()
+install(TARGETS tsac-ng tsac-ng-lib
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(FILES include/tsac.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES LICENSE THIRD_PARTY.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+
+if(BUILD_TESTING)
+    add_test(NAME cli_help COMMAND tsac-ng --help)
+    set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "tsac-ng version ${PROJECT_VERSION}")
+
+    foreach(test test_codec test_cpu_dispatch test_wav)
+        add_executable(${test} tests/${test}.c)
+        target_include_directories(${test} PRIVATE include src)
+        if(NOT WIN32)
+            target_link_libraries(${test} PRIVATE m)
+        endif()
+        add_test(NAME ${test} COMMAND ${test})
+    endforeach()
+    target_link_libraries(test_codec PRIVATE tsac-ng-lib)
+    target_link_libraries(test_cpu_dispatch PRIVATE Threads::Threads)
+
+    # Never fetch weights during configure, build or test.
+    add_executable(test_transformer src/test_transformer.c)
+    target_include_directories(test_transformer PRIVATE src)
+    target_link_libraries(test_transformer PRIVATE tsac-ng-lib)
+    set(TSAC_TEST_MODEL_DIR "" CACHE PATH "Optional directory containing a matching mono DAC and Transformer pair")
+    if(TSAC_TEST_MODEL_DIR)
+        add_test(NAME transformer_mono COMMAND test_transformer
+            "${TSAC_TEST_MODEL_DIR}/dac_mono_q8.bin" "${TSAC_TEST_MODEL_DIR}/tsac_mono_q8.bin")
+    endif()
+
+    if(UNIX)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME test_download_models COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_download_models.py")
+        endif()
+    endif()
+endif()

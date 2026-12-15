@@ -1,25 +1,3 @@
-    if (!ctx) return;
-
-    if (ctx->backend == TSAC_BACKEND_CUDA)
-        tsac_cuda_shutdown(ctx->backend_priv);
-    else if (ctx->backend == TSAC_BACKEND_HIP)
-        tsac_hip_shutdown(ctx->backend_priv);
-    else if (ctx->backend == TSAC_BACKEND_VULKAN)
-        tsac_vk_shutdown(ctx->backend_priv);
-    else if (ctx->backend == TSAC_BACKEND_LLVM)
-        tsac_llvm_shutdown(ctx->backend_priv);
-
-    if (ctx->trf) {
-        tsac_transformer_free(ctx->trf);
-        free(ctx->trf);
-    }
-    dac_model_destroy(ctx->model);
-    free(ctx->model_path);
-    free(ctx->trf_model_path);
-    memset(ctx, 0, sizeof(*ctx));
-    free(ctx);
-}
-
 /* Compress float32 PCM audio to TXC codebook indices. */
 int tsac_compress(TSACContext *ctx,
                   const float *pcm, int n_samples, int channels,
@@ -29,14 +7,22 @@ int tsac_compress(TSACContext *ctx,
     if (!ctx || !ctx->initialized || !pcm || !out_data || !out_size)
         return TSAC_ERR_PARAM;
 
-    if (n_codebooks < 1 || n_codebooks > 12)
+    if ((channels != 1 && channels != 2) || n_samples < 1 ||
+        n_samples > INT_MAX - 511 || n_samples > INT_MAX / channels)
         return TSAC_ERR_PARAM;
 
-    if (channels != 1 && channels != 2)
+    int max_cb = channels == 1 ? 9 : 12;
+    if (!n_codebooks) n_codebooks = max_cb;
+    if (n_codebooks < 1 || n_codebooks > max_cb) {
+        fprintf(stderr, "tsac-ng: %d-channel input requires 1 to %d codebooks\n", channels, max_cb);
         return TSAC_ERR_PARAM;
-
-    if (n_samples < 1)
-        return TSAC_ERR_PARAM;
+    }
+    int ready = ensure_dac_loaded(ctx, channels);
+    if (ready != TSAC_OK) return ready;
+    if (!ctx->fast_mode) {
+        ready = ensure_transformer_loaded(ctx, channels == 2);
+        if (ready != TSAC_OK) return ready;
+    }
 
     TSCHeader hdr;
     txc_header_init(&hdr, channels == 2 ? 1 : 0, n_codebooks, 44100);
@@ -70,7 +56,7 @@ int tsac_compress(TSACContext *ctx,
         int ret = cpu_encoder_run(ctx->model->tensors, ctx->model->n_tensors,
                                   pcm, n_samples, channels,
                                   n_codebooks, hdr.block_len,
-                                  &codebook_indices, &n_frames);
+                                  &codebook_indices, &n_frames, ctx->n_threads);
         if (ret != TSAC_OK) return ret;
     }
 
@@ -78,28 +64,15 @@ int tsac_compress(TSACContext *ctx,
     if (ctx->fast_mode) {
         ret = txc_write(&hdr, codebook_indices, n_frames, out_data, out_size);
     } else {
-        ret = ensure_transformer_loaded(ctx, channels == 2 ? 1 : 0);
-        if (ret == TSAC_OK) {
+        {
             uint8_t *payload = NULL;
             size_t payload_len = 0;
             uint32_t crc = 0;
-            int n_streams = 1;
-            if (ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
-                n_streams = n_frames / 256;
-                if (n_streams < 1) n_streams = 1;
-                if (n_streams > 128) n_streams = 128;
-                ret = tsac_vk_normal_encode(ctx->backend_priv, codebook_indices, n_frames, n_codebooks,
-                                            ctx->trf, n_streams, &payload, &payload_len, &crc);
-                if (ret != TSAC_OK) {
-                    fprintf(stderr, "tsac-ng: Vulkan Transformer encode fallback to CPU (err=%d)\n", ret);
-                    n_streams = 1;
-                    ret = tsac_normal_encode(codebook_indices, n_frames, n_codebooks,
-                                             ctx->trf, &payload, &payload_len, &crc);
-                }
-            } else {
-                ret = tsac_normal_encode(codebook_indices, n_frames, n_codebooks,
-                                         ctx->trf, &payload, &payload_len, &crc);
-            }
+            /* The entropy model defines the bitstream. Vulkan still runs the
+             * DAC, but unverified driver arithmetic must not produce new files. */
+            const int n_streams = 1;
+            ret = tsac_normal_encode(codebook_indices, n_frames, n_codebooks,
+                                     ctx->trf, &payload, &payload_len, &crc);
             if (ret == TSAC_OK) {
                 ret = txc_write_normal(&hdr, n_frames, n_streams, payload, payload_len, crc,
                                        out_data, out_size);
@@ -137,29 +110,30 @@ int tsac_decompress(TSACContext *ctx,
     int is_stereo_model = (hdr.flags & 0x80U) ? 1 : 0;
     int n_ch_streams    = (hdr.flags & 0x7FU) ? (int)(hdr.flags & 0x7FU) : 1;
 
+    if (hdr.n_codebooks > (is_stereo_model ? 12 : 9)) return TSAC_ERR_FORMAT;
+    ret = ensure_dac_loaded(ctx, is_stereo_model ? 2 : 1);
+    if (ret != TSAC_OK) return ret;
+
     if (hdr.version >= 1) {
         ret = ensure_transformer_loaded(ctx, is_stereo_model);
         if (ret != TSAC_OK) return ret;
-        if (ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
-            ret = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
-                                        (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                        n_streams, n_ch_streams,
-                                        expected_crc, 1,
-                                        &codebook_indices, &n_frames);
-            if (ret != TSAC_OK) {
-                fprintf(stderr, "tsac-ng: Vulkan Transformer fallback to CPU (err=%d)\n", ret);
-                ret = tsac_normal_decode(payload, payload_len, ctx->trf,
-                                         (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                         n_streams, n_ch_streams, ctx->n_threads,
-                                         expected_crc, 1,
-                                         &codebook_indices, &n_frames);
+        ret = tsac_normal_decode(payload, payload_len, ctx->trf,
+                                 (int)hdr.n_blocks, (int)hdr.n_codebooks,
+                                 n_streams, n_ch_streams, ctx->n_threads,
+                                 expected_crc, 1,
+                                 &codebook_indices, &n_frames);
+        if (ret == TSAC_ERR_CRC && ctx->backend == TSAC_BACKEND_VULKAN && ctx->backend_priv) {
+            /* Old GPU encoders can differ from the CPU model. Only use the
+             * legacy decode if it reconstructs the exact original indices. */
+            fprintf(stderr, "tsac-ng: retrying legacy Vulkan Transformer after CPU CRC mismatch\n");
+            int legacy = tsac_vk_normal_decode(ctx->backend_priv, payload, payload_len, ctx->trf,
+                                                (int)hdr.n_blocks, (int)hdr.n_codebooks,
+                                                n_streams, n_ch_streams, expected_crc, 1,
+                                                &codebook_indices, &n_frames);
+            if (legacy == TSAC_OK) {
+                fprintf(stderr, "tsac-ng: legacy Vulkan Transformer CRC verified\n");
+                ret = TSAC_OK;
             }
-        } else {
-            ret = tsac_normal_decode(payload, payload_len, ctx->trf,
-                                     (int)hdr.n_blocks, (int)hdr.n_codebooks,
-                                     n_streams, n_ch_streams, ctx->n_threads,
-                                     expected_crc, 1,
-                                     &codebook_indices, &n_frames);
         }
         if (ret != TSAC_OK) return ret;
     } else {
@@ -177,6 +151,11 @@ int tsac_decompress(TSACContext *ctx,
     *out_channels = model_ch * n_ch_streams;
     *out_samples  = (int)(hdr.n_blocks * hdr.block_len);
 
+    if ((size_t)*out_samples > SIZE_MAX / sizeof(float) / (size_t)*out_channels ||
+        *out_samples > INT_MAX / model_ch) {
+        free(codebook_indices);
+        return TSAC_ERR_FORMAT;
+    }
     size_t total_samples = (size_t)(*out_samples) * (size_t)(*out_channels);
     float *pcm = (float *)calloc(total_samples, sizeof(float));
     if (!pcm) {
@@ -279,12 +258,3 @@ int tsac_decompress(TSACContext *ctx,
     *out_pcm = pcm;
     return TSAC_OK;
 }
-
-/* Compress a WAV file to TXC format.
- * Reads PCM from in_wav, encodes with n_codebooks, writes to out_txc. */
-int tsac_compress_file(TSACContext *ctx, const char *in_wav, const char *out_txc, int n_codebooks)
-{
-    if (!ctx || !in_wav || !out_txc)
-        return TSAC_ERR_PARAM;
-
-    FILE *f = fopen(in_wav, "rb");

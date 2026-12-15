@@ -1,6 +1,8 @@
 /*
  * cpu_riscv.c — RISC-V Vector Extension (RVV) SIMD acceleration for TSAC.
  *
+ * Research prototype only, excluded from codec builds. The vector kernels
+ * must pass scalar parity tests before enabling dispatch.
  * RISC-V baseline: RV64GC (IMAFDC) + Linux ABI
  * Optional: V (Vector Extension) 1.0+ for SIMD via C intrinsics
  *
@@ -15,20 +17,11 @@
 
 #ifdef __riscv
 
-/* Detect RISC-V features via /proc/cpuinfo (Linux) */
-int riscv_has_rvv = 0;
+/* Do not infer the V extension from the "v" in "rv64" or "riscv". */
+static const int riscv_has_rvv = 0;
 
 int cpu_arch_init(void) {
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (f) {
-        char buf[1024];
-        while (fgets(buf, sizeof(buf), f))
-            if (strstr(buf, "riscv") || strstr(buf, "rv64"))
-                if (strstr(buf, "v"))
-                    riscv_has_rvv = 1;
-        fclose(f);
-    }
-    return 0; /* RISC-V baseline always works (scalar) */
+    return 0;
 }
 
 const char *cpu_arch_name(void) {

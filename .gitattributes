@@ -1,0 +1,6 @@
+# Keep the research history available to contributors, not in source archives.
+/.ai export-ignore
+/.sisyphus export-ignore
+/docs/evidence export-ignore
+/scripts/*.sh text eol=lf
+/scripts/models.sha256 text eol=lf

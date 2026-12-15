@@ -1,10 +1,10 @@
 /*
  * tsac_normal_decode.c — Normal-mode TSAC Transformer + Range Coder encode & decode.
  *
- * Verified 0-ULP bit-exact against official TSAC/tsac.exe + libnc.dll:
+ * CPU entropy path shared by the public CPU and Vulkan codecs:
  *   - Supports single-stream & multi-stream (n_streams >= 1, n_ch_streams >= 1)
  *   - Exact n_ctx (1024) KV-cache reset + n_ctx/4 (256) frame re-prefill
- *   - Persistent multi-threaded worker pool across streams on Windows
+ *   - Persistent multi-threaded worker pool across streams on Windows and POSIX
  *   - Binary-tree range coding over 1024-symbol BF16 probability distribution
  *   - MPEG-2 CRC32 (0x04C11DB7, init 0xFFFFFFFF) over little-endian int32_t
  */
@@ -255,20 +255,26 @@ int tsac_normal_decode(const uint8_t *compressed, size_t comp_len,
                        int **indices_out, int *out_frames) {
     if (!compressed || !tf || !tf->loaded || !indices_out || !out_frames)
         return TSAC_ERR_PARAM;
-    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks || n_cb > TF_MAX_CB)
+    *indices_out = NULL;
+    *out_frames = 0;
+    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks ||
+        n_cb > tf->n_cb_embeds || n_cb > TF_MAX_CB)
         return TSAC_ERR_PARAM;
     if (n_streams < 1) n_streams = 1;
     if (n_ch_streams < 1) n_ch_streams = 1;
+    if (n_streams > n_frames) n_streams = n_frames; /* trailing streams would be empty */
+    if (n_ch_streams > 127 || n_streams > UINT16_MAX ||
+        (size_t)n_frames > SIZE_MAX / sizeof(int) / n_cb / n_ch_streams)
+        return TSAC_ERR_FORMAT;
 
     int B = n_streams * n_ch_streams;
     int nw = (n_threads > 1) ? n_threads : 1;
     if (nw > B) nw = B;
     if (nw > 32) nw = 32;
+    const int allocated_workers = nw;
 
-    if (B > 1) {
-        fprintf(stderr, "[trf_dec] frames=%d cb=%d streams=%d ch_streams=%d threads=%d\n",
-                n_frames, n_cb, n_streams, n_ch_streams, nw);
-    }
+    fprintf(stderr, "[trf_dec] CPU frames=%d cb=%d streams=%d ch_streams=%d threads=%d\n",
+            n_frames, n_cb, n_streams, n_ch_streams, nw);
 
     size_t total_idx = (size_t)n_frames * n_ch_streams * n_cb;
     int *all_idx = (int *)calloc(total_idx, sizeof(int));
@@ -305,7 +311,7 @@ int tsac_normal_decode(const uint8_t *compressed, size_t comp_len,
     RangeCoder rc;
     int ret = rc_decoder_init(&rc, compressed, comp_len);
     if (ret != TSAC_OK) {
-        for (int w = 0; w < nw; w++) tsac_worker_scratch_free(&scratches[w]);
+        for (int w = 0; w < allocated_workers; w++) tsac_worker_scratch_free(&scratches[w]);
         for (int b = 0; b < B; b++) tsac_stream_state_free(&states[b]);
         free(all_idx); free(states); free(scratches);
         free(h_t_all); free(cb_sum_all); free(probs_all);
@@ -470,7 +476,7 @@ int tsac_normal_decode(const uint8_t *compressed, size_t comp_len,
 #endif
     }
 
-    for (int w = 0; w < nw; w++) tsac_worker_scratch_free(&scratches[w]);
+    for (int w = 0; w < allocated_workers; w++) tsac_worker_scratch_free(&scratches[w]);
     for (int b = 0; b < B; b++) tsac_stream_state_free(&states[b]);
     free(states);
     free(scratches);
@@ -483,14 +489,9 @@ int tsac_normal_decode(const uint8_t *compressed, size_t comp_len,
         return decode_err;
     }
 
-    if (check_crc) {
-        uint32_t crc = tsac_crc32((const uint8_t *)all_idx,
-                                  total_idx * sizeof(int32_t),
-                                  0xFFFFFFFFU);
-        if (crc != expected_crc) {
-            fprintf(stderr, "tsac-ng: warning: normal-mode CRC32 mismatch "
-                    "(computed=0x%08x expected=0x%08x)\n", crc, expected_crc);
-        }
+    if (check_crc && tsac_check_indices_crc32(all_idx, total_idx, expected_crc) != TSAC_OK) {
+        free(all_idx);
+        return TSAC_ERR_CRC;
     }
 
     *indices_out = all_idx;
@@ -506,9 +507,11 @@ int tsac_normal_encode(const int *indices, int n_frames, int n_cb,
                        uint32_t *crc_out) {
     if (!indices || !tf || !tf->loaded || !payload_out || !payload_len || !crc_out)
         return TSAC_ERR_PARAM;
-    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks || n_cb > TF_MAX_CB)
+    if (n_frames <= 0 || n_cb <= 0 || n_cb > tf->n_codebooks ||
+        n_cb > tf->n_cb_embeds || n_cb > TF_MAX_CB)
         return TSAC_ERR_PARAM;
 
+    fprintf(stderr, "[trf_enc] CPU frames=%d cb=%d streams=1\n", n_frames, n_cb);
     TfStreamState st;
     TfWorkerScratch ws;
     if (tsac_stream_state_alloc(tf, &st) != TSAC_OK) return TSAC_ERR_MEMORY;
@@ -579,9 +582,7 @@ int tsac_normal_encode(const int *indices, int n_frames, int n_cb,
         return ret;
     }
 
-    *crc_out = tsac_crc32((const uint8_t *)indices,
-                          (size_t)n_frames * n_cb * sizeof(int32_t),
-                          0xFFFFFFFFU);
+    *crc_out = tsac_indices_crc32(indices, (size_t)n_frames * n_cb);
     *payload_out = re.buf;
     *payload_len = re.buf_len;
     return TSAC_OK;

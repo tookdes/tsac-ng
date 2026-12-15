@@ -12,7 +12,9 @@ extern "C" {
 /* Initialize a TSCHeader with defaults */
 void txc_header_init(TSCHeader *hdr, int stereo, int n_codebooks, int sample_rate);
 
-/* Write fast-mode .tsac container (FBAZ v0, 8-byte header + 10-bit BE packed indices) */
+/* Write fast-mode .tsac container (FBAZ v0, 8-byte header + 10-bit BE packed indices).
+ * n_frames counts temporal frames; indices are [frame][channel stream][codebook].
+ * No CRC is stored in v0. */
 int txc_write(const TSCHeader *hdr,
               const int *codebook_indices, int n_frames,
               uint8_t **out_data, size_t *out_size);
@@ -30,7 +32,7 @@ int txc_parse_header(const uint8_t *data, size_t data_size,
                      uint32_t *crc_out,
                      const uint8_t **payload_out, size_t *payload_len_out);
 
-/* Parse fast-mode .tsac/.txc container to codebook indices */
+/* Parse v0 to the same [frame][channel stream][codebook] layout as txc_write. */
 int txc_read(const uint8_t *data, size_t data_size,
              TSCHeader *hdr,
              int **codebook_indices, int *n_frames);

@@ -72,26 +72,12 @@ static void enc_conv1d_mt(float *o, const float *x, const float *w, const float 
         int e = s + per;
         if (s >= Co) break;
         if (e > Co) e = Co;
-        jobs[launched] = (EncConvJob){ s, e, o, x, w, b, T_in, T_out, K, Ci, Co, stride, dilation, pad };
-        tsac_thread_create(&tid[launched], enc_conv_thread, &jobs[launched]);
-        launched++;
+        jobs[t] = (EncConvJob){ s, e, o, x, w, b, T_in, T_out, K, Ci, Co, stride, dilation, pad };
+        tsac_start_or_run(tid, &launched, enc_conv_thread, &jobs[t]);
     }
     for (int t = 0; t < launched; t++) tsac_thread_join(tid[t]);
     free(tid);
     free(jobs);
-}
-
-static int enc_default_threads(void) {
-#ifdef _WIN32
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    int n = (int)si.dwNumberOfProcessors;
-    if (n < 1) n = 1;
-    if (n > 8) n = 8;
-    return n;
-#else
-    return 4;
-#endif
 }
 
 typedef struct {
@@ -151,7 +137,7 @@ static void free_enc_weights(EncWeights *W) {
 int cpu_encoder_run(DACTensor *ts, int nt,
                     const float *pcm, int n_samples, int channels,
                     int n_codebooks, int block_len,
-                    int **codebook_indices, int *n_frames) {
+                    int **codebook_indices, int *n_frames, int n_threads) {
     if (!ts || !pcm || !codebook_indices || !n_frames || block_len <= 0)
         return TSAC_ERR_PARAM;
 
@@ -159,12 +145,12 @@ int cpu_encoder_run(DACTensor *ts, int nt,
     if (nf < 1) nf = 1;
     *n_frames = nf;
 
-    int n_threads = enc_default_threads();
+    if (n_threads < 1) n_threads = 1;
     int rvq_dim = 1024;
     int padded_samples = nf * block_len;
 
-    fprintf(stderr, "[cpu_enc] SIMD=%s frames=%d cb=%d ch=%d blk=%d threads=%d\n",
-            cpu_simd_name(), nf, n_codebooks, channels, block_len, n_threads);
+    fprintf(stderr, "[cpu_enc] frames=%d cb=%d ch=%d blk=%d threads=%d\n",
+            nf, n_codebooks, channels, block_len, n_threads);
 
     /* Pre-dequantize all encoder conv weights once */
     EncWeights W;

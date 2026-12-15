@@ -1,90 +1,60 @@
-# tsac-ng — 神经音频编解码器（多后端）
+# tsac-ng
 
-**tsac-ng v0.2.0** — 对 TSAC 神经音频编解码器的独立 C/C++ 重实现，兼容官方 `.tsac` / `.txc` 码流与 `.bin` 模型权重，并支持基于 **Vulkan Compute** 的跨平台 GPU 加速。
+[English](README.md) · [API](docs/API.md) · [码流格式](docs/ARCHITECTURE.md) · [实机验证](docs/LOCAL_VALIDATION.md)
 
-> **AI 辅助逆向与实现**：单人开发者配合 AI 编程助手从零重建。
-> 容器格式、BF8/BF8L 量化、自适应算术编码器、Transformer 结构与 DAC 计算图均与官方 `tsac` 实测对齐（双向 **0 CRC32 错误**）。
+tsac-ng 是 [Fabrice Bellard 的 TSAC](https://bellard.org/tsac/) **有损音频编解码器**的独立 C/C++ 实现。项目通过 AI 辅助逆向分析开发，可搭配 TSAC Q8 权重读写 FBAZ 码流。运行时无需原版可执行文件，本项目也不是官方发行版。
 
-## 兼容性状态
+## 编译和测试
 
-| 功能 | 状态 | 说明 |
-|---------|:------:|-------|
-| **普通模式 TSAC 解码（CPU + Vulkan）** | ✅ | 单声道/立体声与官方 `tsac` **0 CRC32 错误**对齐，已验证 3.15 小时完整录音（`977,205` 帧，9 码本，`B=128`） |
-| **普通模式 TSAC 编码（CPU + Vulkan）** | ✅ | 多流 Vulkan Transformer 编码（自动扩展至最多 128 流）；生成码流可被官方 `tsac --cuda` 以 **0 CRC32 错误**解码 |
-| **快速模式 TXC 编解码** | ✅ | 10-bit 定长打包 + CRC32（`0x04C11DB7`） |
-| **BF8 / BF8L 量化与矩阵乘** | ✅ | 与 CPU 参考实现 `0-ULP` 对齐的 Vulkan Transformer 着色器 |
-| **DAC 编解码器（CPU + Vulkan）** | ✅ | 64×64 共享内存 + 4×4 寄存器分块 GEMM（`conv1d` / `convt1d`），`batch=256`，预计算 RVQ LUT |
-| **Transformer（12 层 GPT-2 + RoPE）** | ✅ | 8 个 Vulkan 计算着色器 + CPU 回退 |
-| **自适应算术编码器** | ✅ | 精确 `get_freq` 与多流编解码对齐 |
-| **CPU SIMD 后端** | ✅ | x86-64（AVX/AVX2/AVX-512）、ARM64（NEON/SVE）、RISC-V（RVV）与标量回退 |
-| **Vulkan 后端** | ✅ | 运行时动态加载 `vulkan-1.dll` / `libvulkan.so`（无链接期 SDK 依赖），覆盖完整 DAC + 普通模式 Transformer 编解码 |
-| **CUDA / HIP / LLVM 后端** | ⚠️ | 保留于仓库；当前主力 GPU 路径为 Vulkan |
+需要 CMake 3.20+ 及 C11 工具链。从仓库根目录运行：
 
-## 实测性能（NVIDIA GeForce RTX 4070，Vulkan）
-
-| 测试样本 | 模式 | 实测结果 |
-|----------|------|----------|
-| **3.15 小时单声道**（`977,205` 帧，9 码本，`B=128`） | 普通模式解码 | `[vk_trf_dec]` ~105s + `[vk_dac]`（`batch=256`）全程跑通，`6.69 kb/s`，峰值内存 `0.24 GB`，**0 CRC32 错误** |
-| **30 秒单声道**（`B=128`） | 普通模式解码 | `2.07s–2.10s`，相对未分块 DAC 最大 FP32 误差 `1.31e-06`，**0 CRC32 错误** |
-| **30 秒单声道**（`B=10`） | 普通模式编码 | 编码 `2.23s`；官方 `tsac --cuda` 解码 `2.30s`、自身 `--vulkan` 解码 `2.95s`，均 **0 CRC32 错误** |
-| **2 秒立体声**（`B=1`） | 普通模式编码 | 编码 `1.13s`；官方 `tsac --cuda` 解码 `1.31s`、自身 `--vulkan` 解码 `1.37s`，均 **0 CRC32 错误** |
-
-## 快速开始
-
-### 编译（Linux / macOS）
-
-```bash
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release -DUSE_VULKAN=ON
-cmake --build . -j$(nproc)
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+cmake --install build --prefix ./stage --config Release
 ```
 
-### 编译（Windows，MSVC + Ninja）
+需要 GPU 加速时先安装 Vulkan 头文件和驱动，再给第一条命令加上 `-DUSE_VULKAN=ON`。若配置阶段提示找不到头文件，构建成功也不代表包含 Vulkan。Windows 可在 Visual Studio 开发者终端使用相同命令；多配置生成器通常输出到 `build/Release/tsac-ng.exe`。另见[后端说明](docs/GPU_BACKENDS.md)。
 
-```cmd
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_VULKAN=ON
-ninja -C build
+## 下载模型
+
+代码仓库不含权重，CMake 不会自动下载。在 POSIX shell 中运行下列命令，需安装 curl 或 wget，以及 sha256sum 或 shasum：
+
+```sh
+sh scripts/download_models.sh ./models/tsac
 ```
 
-> **重新编译 GLSL 着色器**（仅在修改 `src/vulkan/shaders/*.comp` 时需要）：
-> 仓库已内置预编译 SPIR-V 头文件（`src/vulkan/vulkan_shaders.h` 与 `src/vulkan/vulkan_trf_shaders.h`），如需重新生成：
-> ```bash
-> GLSLC=/path/to/glslc python scripts/compile_vk_shaders.py
-> ```
+脚本会按[固定的 SHA-256 清单](scripts/models.sha256)核验现有文件和新下载的文件。也可从[上游发布页](https://github.com/Hope2333/tsac-ng/releases/expanded_assets/v0.1.0-models)手动下载四个文件并保留原名。详见[来源与授权说明](THIRD_PARTY.md)。
 
-### 使用示例
+## 使用
 
-```bash
-# 普通模式编码（Vulkan GPU，自动多流）
-./tsac-ng --vulkan -m dac_mono_q8.bin -M tsac_mono_q8.bin c input.wav output.tsac
+输入要求：44,100 Hz 的单声道或双声道 RIFF/WAVE，整数 PCM（8/16/24/32 位）或 32 位浮点。其他采样率请先转换。解码输出为 32 位浮点 WAV，最后一块可能补齐到 512 个采样点的整数倍。请分别指定输入和输出路径。
 
-# 普通模式解码（Vulkan GPU）
-./tsac-ng --vulkan -m dac_mono_q8.bin -M tsac_mono_q8.bin d input.tsac output.wav
+```sh
+# 普通模式，CPU。传入目录后按声道选模型。
+./build/tsac-ng -m ./models/tsac c input.wav audio.tsac
+./build/tsac-ng -m ./models/tsac d audio.tsac decoded.wav
 
-# 快速模式编解码（跳过 Transformer）
-./tsac-ng --vulkan -f -m dac_mono_q8.bin c input.wav output.txc
-./tsac-ng --vulkan -f -m dac_mono_q8.bin d input.txc output.wav
+# 快速模式。解码按文件头识别模式，不依赖扩展名。
+./build/tsac-ng -f -m ./models/tsac c input.wav fast.txc
+./build/tsac-ng -m ./models/tsac d fast.txc fast.wav
 
-# 纯 CPU 解码（去掉 --vulkan）
-./tsac-ng -m dac_mono_q8.bin -M tsac_mono_q8.bin d input.tsac output.wav
+# 明确指定单声道权重，使用 Vulkan 加速 DAC 并显示诊断信息
+./build/tsac-ng -v --vulkan -m ./models/tsac/dac_mono_q8.bin -M ./models/tsac/tsac_mono_q8.bin c mono.wav mono.tsac
 ```
 
-## 后端状态
+选项放在命令前：`c` 压缩，`d` 解压，`t` 将 WAV 压缩后再解压回 WAV。`-q N` 指定码本数，单声道 1–9、联合立体声 1–12，默认取上限。`-T N` 设置 CPU 线程数。不支持 `-s`、`-c` 或 `--batch_size`，与原版命令行并非完全兼容。
 
-| 后端 | 构建 | 运行时 | 备注 |
-|---------|:-----:|:-------:|-------|
-| **Vulkan** | ✅ | ✅ | 主力 GPU 后端；完整 DAC + 普通模式 Transformer 编解码；运行时动态加载 |
-| **CPU (x86-64)** | ✅ | ✅ | AVX/AVX2/AVX-512 自动调度 + 标量回退 |
-| **CPU (ARM64)** | ✅ | ✅ | NEON + SVE 自动检测 |
-| **CPU (RISC-V)** | ✅ | ✅ | RVV + 标量回退 |
-| **CUDA** | ✅ | ⚠️ | SM 8.0+ |
-| **HIP/ROCm** | ✅ | ⚠️ | gfx1030+ |
-| **LLVM JIT** | ✅ | ⚠️ | 实验性 |
+## 兼容性与性能边界
+
+- **普通模式（v1）**使用 Transformer 和区间编码。CRC32 校验解出的码本索引，失败应返回错误。校验通过不代表输出 WAV 逐采样一致。
+- **快速模式（v0）**仅按 10 位打包索引，不用 Transformer，**没有 CRC**。需要检查文件完整性时请另存摘要。
+- 默认使用 **CPU**。**Vulkan** 加速 DAC，普通模式的熵编解码默认仍由 CPU 完成，部分旧码流可能需要 Vulkan 重试解码。CUDA、HIP、LLVM 代码仅供研究，当前不能选用。
+- 文件接口会缓冲整段 PCM。以 977,205 帧单声道为例，仅 PCM 缓冲就需要 2,001,315,840 字节（1.86 GiB）。旧版输出的 `max_memory` 是按模型大小推算的数字，不是进程峰值。速度和峰值请在目标机器实测。
+
+跨设备使用前请按[实机清单](docs/LOCAL_VALIDATION.md)验证，务必保留原始音频。另见[排查指南](docs/TROUBLESHOOTING.md)。
 
 ## 许可证
 
-MIT
-
-```
-tsac-ng v0.2.0 — Copyright (c) 2026 Hope2333 (幽零小喵)
-```
+[MIT](LICENSE) · Copyright (c) 2026 Hope2333 (幽零小喵)。[第三方声明与来源](THIRD_PARTY.md)。

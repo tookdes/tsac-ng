@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Offline TSAC interop check on generated WAVs. See docs/LOCAL_VALIDATION.md."""
+
+import argparse
+import hashlib
+import math
+from pathlib import Path
+import struct
+import subprocess
+import time
+import wave
+
+
+RATE = 44100
+BLOCK = 512
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def check_models(folder, mono_only):
+    manifest = Path(__file__).resolve().with_name("models.sha256")
+    for row in manifest.read_text().splitlines():
+        digest, name = row.split()
+        if mono_only and "stereo" in name:
+            continue
+        sha = hashlib.sha256()
+        with (folder / name).open("rb") as model:
+            for chunk in iter(lambda: model.read(2**20), b""):
+                sha.update(chunk)
+        check(sha.hexdigest() == digest, f"{name}: unexpected SHA-256")
+
+
+def tone(path, channels, frames):
+    # Block-aligned files avoid mistaking end padding for a decoder difference.
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((channels, 2, RATE, frames, "NONE", "not compressed"))
+        for start in range(0, frames, BLOCK):
+            pcm = [round(9000 * math.sin(2 * math.pi * freq * i / RATE))
+                   for i in range(start, start + BLOCK) for freq in (440, 659)[:channels]]
+            wav.writeframesraw(struct.pack(f"<{len(pcm)}h", *pcm))
+
+
+def samples(path, channels, frames):
+    # Only the PCM16 and float32 WAV outputs of the two local decoders.
+    with path.open("rb") as wav:
+        header = wav.read(12)
+        check(header[:4] == b"RIFF" and header[8:] == b"WAVE", f"{path}: not WAV")
+        fmt = None
+        while True:
+            chunk, size = struct.unpack("<4sI", wav.read(8))
+            if chunk == b"data":
+                break
+            if chunk == b"fmt ":
+                check(size >= 16, f"{path}: short fmt")
+                fmt = struct.unpack("<HHIIHH", wav.read(16))
+                size -= 16
+            wav.seek(size + size % 2, 1)
+        check(fmt and fmt[1:3] == (channels, RATE), f"{path}: wrong channels or rate")
+        encoding = (fmt[0], fmt[-1])
+        check(encoding in ((1, 16), (3, 32)), f"{path}: unsupported WAV {encoding}")
+        width = fmt[-1] // 8
+        check(size == channels * frames * width, f"{path}: unexpected sample count")
+        rms = [0.0] * channels
+        separation = 0.0
+        for _ in range(frames // BLOCK):
+            block = struct.unpack(f"<{channels * BLOCK}{'h' if width == 2 else 'f'}",
+                                  wav.read(channels * BLOCK * width))
+            for index, value in enumerate(block):
+                if width == 2:
+                    value /= 32768
+                check(math.isfinite(value), "non-finite PCM")
+                rms[index % channels] += value * value
+                if index % channels == 0:
+                    left = value
+                else:
+                    separation += (left - value) ** 2
+                yield value
+        check(channels == 1 or separation > frames * 1e-8, f"{path}: indistinguishable channels")
+        check(min(rms) > frames * 1e-8, f"{path}: near-silent channel")
+
+
+def compare(ref, test, channels, frames):
+    peak = total = 0.0
+    # Exhaust both generators so both sets of channel checks run.
+    left, right = samples(ref, channels, frames), samples(test, channels, frames)
+    for _ in range(channels * frames):
+        diff = abs(next(left) - next(right))
+        peak = max(peak, diff)
+        total += diff * diff
+    check(next(left, None) is None and next(right, None) is None, "extra PCM")
+    rmse = math.sqrt(total / (channels * frames))
+    print(f"{test.name}: same-stream RMSE={rmse:.6g}, max={peak:.6g}")
+    check(rmse <= 0.001 and peak <= 0.01, f"{test.name}: review PCM differences")
+
+
+def run(args, engine, action, source, dest, fast, quality, model_channels, frames):
+    official = engine == "bellard"
+    exe = args.bellard if official else args.ng
+    flags = ["-v"]
+    if official and args.bellard_cuda:
+        flags += ["--cuda"]
+    if not official:
+        suffix = "mono_q8.bin" if model_channels == 1 else "stereo_q8.bin"
+        flags += ["-m", str(args.models / ("dac_" + suffix))]
+        if not fast:
+            flags += ["-M", str(args.models / ("tsac_" + suffix))]
+        if engine == "vk":
+            flags += ["--vulkan"]
+    if action == "c":
+        flags += ["-q", str(quality)]
+        if fast:
+            flags += ["-f"]
+    cmd = [str(exe), *flags, action, str(source), str(dest)]
+    start = time.perf_counter()
+    proc = subprocess.run(cmd, cwd=exe.parent, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=600)
+    elapsed = time.perf_counter() - start
+    log = dest.with_name(dest.name + ".log")
+    log.write_bytes(proc.stdout)
+    text = proc.stdout.decode(errors="replace").lower()
+    print(f"{dest.name}: {elapsed:.3f}s, {frames / RATE / elapsed:.2f}x realtime",
+          flush=True)
+    check(proc.returncode == 0 and dest.is_file() and dest.stat().st_size,
+          f"{dest.name}: exit {proc.returncode}, see {log}")
+    check(not any(s in text for s in ("crc32 mismatch", "invalid crc", "falling back", "fallback")),
+          f"{dest.name}: CRC or fallback diagnostic, see {log}")
+    if engine == "vk":
+        gpu = [line for line in text.splitlines() if "[vk] gpu:" in line]
+        check(any(args.gpu.lower() in line for line in gpu), f"wrong Vulkan device: {gpu}")
+        marker = "[vk_enc]" if action == "c" else "[vk_dac]"
+        check(marker in text, f"{dest.name}: missing {marker}, see {log}")
+    if not official:
+        marker = "[trf_enc]" if action == "c" else "[trf_dec]"
+        check((marker in text) != fast and "[vk_trf_" not in text,
+              f"{dest.name}: unexpected entropy path, see {log}")
+
+
+def decode_matrix(args, engines, stream, origin, fast, quality, channels, frames, dual=False):
+    ref = None
+    for dec in engines:
+        wav = args.out / f"{origin}-{stream.name}-{dec}.wav"
+        run(args, dec, "d", stream, wav, fast, quality, 1 if dual else channels, frames)
+        if ref is None:
+            ref = wav
+            if len(engines) == 1:
+                for _ in samples(ref, channels, frames):
+                    pass
+        else:
+            compare(ref, wav, channels, frames)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ng", type=Path, required=True, help="local tsac-ng binary")
+    parser.add_argument("--models", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True, help="new directory, never overwritten")
+    parser.add_argument("--gpu", help="also require Vulkan on a device matching this substring")
+    parser.add_argument("--bellard", type=Path, help="also use a local official tsac executable")
+    parser.add_argument("--bellard-cuda", action="store_true", help="NVIDIA only: official tsac --cuda")
+    parser.add_argument("--max-quality", action="store_true", help="use 9/12 codebooks instead of 6")
+    parser.add_argument("--peer", type=Path, help="other host's trusted results directory")
+    parser.add_argument("--dual-fast", type=Path, help="trusted separate-channel v0 with distinct L/R")
+    parser.add_argument("--mono-only", action="store_true")
+    parser.add_argument("--blocks", type=int, default=48)
+    args = parser.parse_args()
+    check(not args.bellard_cuda or args.bellard, "--bellard-cuda requires --bellard")
+    check(1 <= args.blocks <= 4096, "Use 1 to 4096 blocks")
+    for key in ("ng", "models", "bellard", "peer", "dual_fast"):
+        path = getattr(args, key)
+        if path is not None:
+            setattr(args, key, path.resolve(strict=True))
+    check_models(args.models, args.mono_only)
+    args.out = out = args.out.resolve()
+    out.mkdir(parents=True)
+    engines = ["cpu"] + (["vk"] if args.gpu else []) + (["bellard"] if args.bellard else [])
+    print("Testing:", engines, "peer:", bool(args.peer))
+    frames = args.blocks * BLOCK
+    for channels in ([1] if args.mono_only else [1, 2]):
+        source = out / f"tone-{channels}ch.wav"
+        tone(source, channels, frames)
+        quality = (9 if channels == 1 else 12) if args.max_quality else 6
+        for fast in (False, True):
+            ext = "txc" if fast else "tsac"
+            streams = []
+            for enc in engines:
+                stream = out / f"{enc}-{channels}ch.{ext}"
+                run(args, enc, "c", source, stream, fast, quality, channels, frames)
+                streams.append(("local", stream))
+            if args.peer:
+                for enc in ("cpu", "vk", "bellard"):
+                    peer = args.peer / f"{enc}-{channels}ch.{ext}"
+                    if enc != "bellard" or peer.exists():
+                        streams.append(("peer", peer))
+            for origin, stream in streams:
+                with stream.open("rb") as f:
+                    header = f.read(8)
+                check(header == b"FBAZ" + bytes([0, int(not fast), 1 + 128 * (channels - 1), quality]),
+                      f"{stream}: unexpected mode, channels or codebooks")
+                decode_matrix(args, engines, stream, origin, fast, quality, channels, frames)
+    if args.dual_fast:
+        stream = args.dual_fast
+        with stream.open("rb") as f:
+            header = f.read(8)
+        check(len(header) == 8 and header[:7] == b"FBAZ\x00\x00\x02" and 1 <= header[7] <= 9,
+              "expected a separate-channel v0 file using two mono streams")
+        blocks, padding = divmod((stream.stat().st_size - 8) * 8, 2 * 10 * header[7])
+        check(0 < blocks <= 4096 and padding < 8, "expected a short, block-complete dual v0")
+        decode_matrix(args, engines, stream, "dual", True, header[7], 2, blocks * BLOCK, dual=True)
+    print("PASS:", engines, "(only the configurations listed above)")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,7 +6,7 @@ DACTensor *tf(DACTensor *ts, int nt, const char *name) {
 }
 
 /* ================================================================ */
-/*  Scalar kernels (baseline, works on ALL x86-64)                  */
+/*  Scalar kernels (portable baseline)                              */
 /* ================================================================ */
 
 void conv1d_s(float *o, const float *x, const float *w, const float *b,
@@ -91,12 +91,11 @@ void snake_s(float *o, const float *x, const float *a, int n, int C) {
     if (T <= 0) T = 1;
     for (int c = 0; c < C; c++) {
         float al = a[c];
-        float inv_al = 1.0f / (al + 1e-9f);
         int base = c * T;
         for (int t = 0; t < T && base + t < n; t++) {
             float v = x[base + t];
             float sa = sinf(al * v);
-            o[base + t] = v + sa * sa * inv_al;
+            o[base + t] = v + (sa * sa) / (al + 1e-9f);
         }
     }
 }
@@ -111,9 +110,10 @@ void snake_s(float *o, const float *x, const float *a, int n, int C) {
 #define TSAC_TARGET(x) __attribute__((target(x)))
 #endif
 
-#ifdef __AVX__
+#ifdef TSAC_X86_KERNELS
 
 /* Horizontal sum of 8 floats in __m256 */
+TSAC_TARGET("avx,fma")
 static inline float hsum256_ps(__m256 v) {
     __m128 vlow  = _mm256_castps256_ps128(v);
     __m128 vhigh = _mm256_extractf128_ps(v, 1);
@@ -136,6 +136,7 @@ static inline float hsum512_ps(__m512 v) {
  * ii: time index
  * T: time dimension size
  * Returns: __m256 with x[ic_base* T + ii], x[(ic_base+1)*T + ii], ... */
+TSAC_TARGET("avx,fma")
 static inline __m256 gather8(const float *x, int ic_base, int ii, int T, int Ci) {
     float tmp[8];
     for (int k = 0; k < 8 && (ic_base + k) < Ci; k++) {
@@ -447,7 +448,7 @@ void add_avx512(float *o, const float *x, const float *y, int n) {
 
 #endif /* __AVX512F__ */
 
-#endif /* __x86_64__ */
+#endif /* TSAC_X86_KERNELS */
 
 /* ================================================================ */
 /*  Dispatch table                                                  */

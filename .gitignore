@@ -15,7 +15,6 @@ CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
 Makefile
-*.cmake
 
 # IDE
 .vscode/
@@ -43,8 +42,7 @@ build_test/
 TSAC/
 src/vulkan/shaders/*.spv
 
-# AI-LTC state (local only, not versioned)
+# Ignore new local research notes; tracked historical files remain in Git.
 .ai/
 .sisyphus/
 releases/*
-tests/

@@ -1,14 +1,9 @@
 # tsac-ng Project Handbook v0.1.0
 
-## Project Identity
-
-```
-tsac-ng v0.1.0 — Copyright (c) 2026 Hope2333（幽零小喵）
-Clean-room implementation of a neural audio codec,
-independently developed from first principles.
-Like Linux to Unix — same ecosystem compatibility,
-built from scratch with zero shared code.
-```
+> **Historical research notes.** The commands, local files, numerical results and
+> implementation details below describe an earlier prototype. Some files were
+> never distributed. See the [current README](../README.md), [format](ARCHITECTURE.md)
+> and [validation guide](LOCAL_VALIDATION.md) for this build.
 
 ## Architecture Overview
 
@@ -101,7 +96,7 @@ PCM[ch, T]                               indices[n_frames × n_cb]
 3. Check that weight_g broadcast doesn't exceed its allocation
 4. Check `data_size` is in ELEMENTS not BYTES
 
-## Build Matrix
+## Historical build matrix (do not use for current builds)
 
 ```bash
 # x86-64 CPU (default)

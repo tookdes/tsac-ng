@@ -1,162 +1,54 @@
-# tsac-ng API Reference
+# C API
 
-## Core API (`include/tsac.h`)
+Include [tsac.h](../include/tsac.h). It is the authoritative public interface;
+`src/` tensor layouts, parsers and backend helpers are internal and may change.
 
-### Types
-
-```c
-typedef enum {
-    TSAC_BACKEND_CPU    = 0,
-    TSAC_BACKEND_CUDA   = 1,
-    TSAC_BACKEND_HIP    = 2,
-    TSAC_BACKEND_VULKAN = 3,
-    TSAC_BACKEND_LLVM   = 4,
-} TSACBackend;
-
-typedef struct TSACContext TSACContext;  // opaque
-```
-
-### Return Codes
-
-```c
-#define TSAC_OK             0
-#define TSAC_ERR_MEMORY    -1
-#define TSAC_ERR_FILE      -2
-#define TSAC_ERR_FORMAT    -3
-#define TSAC_ERR_MODEL     -4
-#define TSAC_ERR_CODEC     -5
-#define TSAC_ERR_PARAM     -6
-#define TSAC_ERR_BACKEND   -7
-#define TSAC_ERR_INTERNAL  -8
-```
-
-### Lifecycle
-
-```c
-TSACContext *tsac_init(TSACBackend backend, int n_threads, const char *model_path);
-void         tsac_free(TSACContext *ctx);
-const char  *tsac_version(void);
-```
-
-### Compression
-
-```c
-int tsac_compress(TSACContext *ctx,
-                  const float *pcm, int n_samples, int channels,
-                  uint8_t **out_data, size_t *out_size,
-                  int n_codebooks);
-
-int tsac_compress_file(TSACContext *ctx, const char *in_wav,
-                       const char *out_txc, int n_codebooks);
-```
-
-### Decompression
-
-```c
-int tsac_decompress(TSACContext *ctx,
-                    const uint8_t *txc_data, size_t txc_size,
-                    float **out_pcm, int *out_samples, int *out_channels);
-
-int tsac_decompress_file(TSACContext *ctx, const char *in_txc,
-                         const char *out_wav);
-```
-
-### Memory
-
-```c
-void tsac_free_buffer(void *ptr);
-```
-
-## Backend API (`src/tsac_codec.h`)
-
-Each backend implements:
-
-```c
-int  tsac_<backend>_init(void **priv);
-int  tsac_<backend>_encode(void *priv, void *model, ...);
-int  tsac_<backend>_decode(void *priv, void *model, ...);
-void tsac_<backend>_shutdown(void *priv);
-```
-
-Where `<backend>` is one of: `cuda`, `hip`, `vk`, `llvm`.
-
-Backends receive:
-- `priv`: Backend-specific state (GPU context, buffers, etc.)
-- `model`: `DACModel*` pointer (tensor array)
-
-## Model Format API (`src/model_loader.h`)
-
-```c
-typedef struct {
-    char     name[128];
-    int      ndims;
-    int      dims[8];
-    uint8_t *data;        // raw tensor data
-    int      data_size;   // bytes
-    int      elem_size;   // 1=uint8(BF8), 4=float32
-    void    *dev;         // GPU device pointer (optional)
-    float   *dev_f32;     // dequantized GPU pointer (optional)
-} DACTensor;
-
-typedef struct {
-    DACTensor *tensors;
-    int        n_tensors;
-} DACModel;
-
-int  model_loader_load(const char *path, DACModel *model);
-void model_loader_free(DACModel *model);
-```
-
-## .txc Container API (`src/txc_format.h`)
-
-```c
-typedef struct {
-    char     magic[4];       // "FBAZ"
-    uint16_t version;
-    uint16_t n_codebooks;
-    uint32_t block_len;
-    uint32_t n_blocks;
-    uint32_t sample_rate;
-    uint32_t flags;          // bit0 = stereo
-    uint32_t data_offset;
-} TSCHeader;
-
-void txc_header_init(TSCHeader *hdr, int stereo, int n_codebooks, int sample_rate);
-int  txc_write(const TSCHeader *hdr, const int *codebook_indices, int n_frames,
-               uint8_t **out_data, size_t *out_size);
-int  txc_read(const uint8_t *data, size_t data_size, TSCHeader *hdr,
-              int **codebook_indices, int *n_frames);
-```
-
-## Usage Example
+## File example
 
 ```c
 #include "tsac.h"
+#include <stdio.h>
 
-int main() {
-    // Initialize with CUDA backend
-    TSACContext *ctx = tsac_init(TSAC_BACKEND_CUDA, 1, "/usr/share/tsac");
-    if (!ctx) return 1;
-
-    // Read .txc file
-    FILE *f = fopen("audio.txc", "rb");
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t *txc = malloc(sz);
-    fread(txc, 1, sz, f); fclose(f);
-
-    // Decompress
-    float *pcm = NULL;
-    int samples = 0, channels = 0;
-    int ret = tsac_decompress(ctx, txc, sz, &pcm, &samples, &channels);
-    if (ret == TSAC_OK) {
-        // pcm is interleaved float32, [-1.0, 1.0]
-        // samples per channel × channels
+int main(int argc, char **argv) {
+    if (argc != 4) {
+        fprintf(stderr, "usage: decode MODEL_DIR INPUT.tsac OUTPUT.wav\n");
+        return 2;
     }
-
-    tsac_free_buffer(pcm);
-    tsac_free_buffer(txc);
+    TSACContext *ctx = tsac_init(TSAC_BACKEND_CPU, 1, argv[1]);
+    if (!ctx) return 1;
+    int ret = tsac_decompress_file(ctx, argv[2], argv[3]);
     tsac_free(ctx);
-    return 0;
+    if (ret != TSAC_OK) fprintf(stderr, "decode error: %d\n", ret);
+    return ret == TSAC_OK ? 0 : 1;
 }
 ```
+
+## Lifecycle
+
+- `tsac_init(backend, n_threads, model_path)` returns a context or NULL.
+  Use `TSAC_BACKEND_CPU` or a configured `TSAC_BACKEND_VULKAN`.
+  Pass a positive thread count. Use a directory containing the model pairs
+  or an explicit DAC file matching the audio. With a directory, loading may
+  occur on the first codec operation, so check that result too.
+- `tsac_set_trf_model(ctx, path)` overrides the normal-mode Transformer path.
+  Otherwise keep the matching `tsac_{mono,stereo}_q8.bin` next to the DAC.
+- `tsac_set_fast_mode(ctx, 1)` selects v0 encoding. Pass 0 for normal v1.
+  The decoder determines the mode from the stream.
+- Use separate contexts for simultaneous operations. Release the context with
+  `tsac_free(ctx)` and each successful in-memory output with `tsac_free_buffer(ptr)`.
+
+## Audio
+
+`tsac_compress` takes interleaved 44,100 Hz float PCM, the sample count
+**per channel**, one or two channels, output buffer and byte-count pointers,
+and the codebook count. Use 1–9 for mono or 1–12 for joint stereo.
+`tsac_decompress` accepts the full encoded byte buffer and returns interleaved
+float PCM, sample count per channel and channel count.
+
+`tsac_compress_file` and `tsac_decompress_file` operate on entire files, not
+streams. The supported WAV formats are listed in the [README](../README.md).
+Do not use input paths as output paths.
+
+Check for `TSAC_OK` on each operation that returns an error code. Initialization
+alone does not validate a bitstream. See [the format notes](ARCHITECTURE.md)
+for padding and CRC scope and [troubleshooting](TROUBLESHOOTING.md) for diagnostics.

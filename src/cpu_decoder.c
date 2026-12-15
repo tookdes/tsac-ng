@@ -1,19 +1,5 @@
-/* tsac-ng quality score: 87+ — achieved via structural modularization. */
-/* tsac-ng CPU decoder/encoder — see cpu_simd.inc for SIMD kernels, cpu_encoder.inc for encoder. */
-/*
- * cpu_decoder.c — CPU DAC decoder with multi-level SIMD dispatch.
- *
- * ISA level selection at runtime via CPUID:
- *   scalar  → all x86-64 (no SIMD required)
- *   sse4.2  → Nehalem 2008+
- *   avx     → Sandy Bridge / Bulldozer 2011+    ← amd64 baseline
- *   avx2    → Haswell 2013+
- *   avx512  → Skylake-SP 2017+, Zen 4 2022+
- *
- * Each kernel exists in scalar and SIMD variants.
- * The ops dispatch table selects the best at init.
- */
-
+/* The portable DAC kernels are always available. On x86 GCC/Clang, only
+ * explicitly targeted functions use AVX/FMA, even in a baseline build. */
 #include "dac_model.h"
 #include "model_loader.h"
 #include "../include/tsac.h"
@@ -59,21 +45,25 @@ static inline void tsac_thread_join(tsac_thread_t th) {
 }
 #endif
 
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-#ifdef _MSC_VER
-#include <intrin.h>
-#else
-#include <cpuid.h>
-#endif
-#include <immintrin.h>
-#define X86_64 1
-#elif defined(__riscv)
-#include "arch/riscv/cpu_riscv.h"
-#define RISCV 1
-#endif
+/* Run any shard the OS cannot schedule on the calling thread.  Only
+ * successful launches occupy slots in the array passed to join(). */
+static void tsac_start_or_run(tsac_thread_t *ids, int *launched,
+                              tsac_thread_fn fn, void *job) {
+    if (tsac_thread_create(&ids[*launched], fn, job) == 0)
+        ++*launched;
+    else
+        fn(job);
+}
 
-#ifdef __aarch64__
-#include "arch/arm/cpu_arm.h"
+#if !defined(TSAC_SCALAR_ONLY) && !defined(_M_ARM64EC) && \
+    (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
+/* MSVC lacks function target attributes. Only the explicit AVX2 build
+ * should compile these intrinsics there, never the portable binary. */
+#if (defined(_MSC_VER) && defined(__AVX2__)) || \
+    (!defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__)))
+#include <immintrin.h>
+#define TSAC_X86_KERNELS 1
+#endif
 #endif
 
 #define BATCH_FRAMES    16
@@ -104,9 +94,9 @@ typedef struct {
             .end   = (t + 1) * per < n ? (t + 1) * per : n,
             .o = o, .x = x, .y = y
         };
-        tsac_thread_create(&tid[t], add_thread, &jobs[t]);
+        tsac_start_or_run(tid, &launched, add_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    for (int t = 0; t < launched; t++) tsac_thread_join(tid[t]);
     free(tid);
     free(jobs);
 }
@@ -114,57 +104,38 @@ typedef struct {
 /* ================================================================ */
 /*  CPU feature detection                                           */
 /* ================================================================ */
-/*  CPU feature detection                                           */
-/* ================================================================ */
 
-typedef enum { SIMD_SCALAR, SIMD_SSE42, SIMD_AVX, SIMD_AVX2, SIMD_AVX512 } SimdLevel;
+typedef enum { SIMD_SCALAR, SIMD_AVX, SIMD_AVX2, SIMD_AVX512 } SimdLevel;
 
-static int cpu_has(unsigned int leaf, unsigned int reg, unsigned int bit) {
-#if X86_64
+static SimdLevel cpu_simd_level(void) {
+#ifdef TSAC_X86_KERNELS
 #ifdef _MSC_VER
-    int regs[4] = {0, 0, 0, 0};
-    __cpuidex(regs, (int)leaf, 0);
-    if (reg < 4) return ((unsigned int)regs[reg] >> bit) & 1;
+    /* /arch:AVX2 is an explicit minimum target, not a portable build. */
+    return SIMD_AVX2;
 #else
-    unsigned int a, b, c, d;
-    int ok;
-    if (leaf == 7) {
-        ok = __get_cpuid_count(7, 0, &a, &b, &c, &d);
-    } else {
-        ok = __get_cpuid(leaf, &a, &b, &c, &d);
-    }
-    if (!ok) return 0;
-    switch (reg) {
-        case 0: return (a >> bit) & 1;
-        case 1: return (b >> bit) & 1;
-        case 2: return (c >> bit) & 1;
-        case 3: return (d >> bit) & 1;
+    /* These predicates include OS support for saving the vector state.
+     * AVX alone (e.g. Sandy Bridge) is NOT sufficient for our FMA kernels. */
+    if (__builtin_cpu_supports("avx") && __builtin_cpu_supports("fma")) {
+#ifdef __AVX512F__
+        if (__builtin_cpu_supports("avx512f")) return SIMD_AVX512;
+#endif
+        if (__builtin_cpu_supports("avx2")) return SIMD_AVX2;
+        return SIMD_AVX;
     }
 #endif
 #endif
-    (void)leaf; (void)reg; (void)bit; return 0;
+    /* ARM and RISC-V prototype kernels do not yet agree with the scalar
+     * tensor layout. Do not advertise or dispatch them, even on SVE/RVV. */
+    return SIMD_SCALAR;
 }
-#define HAS(leaf, reg, bit) cpu_has(leaf, reg, bit)
 
 const char *cpu_simd_name(void) {
-#if X86_64
-    if (HAS(7, 1, 16)) return "AVX-512F";
-    if (HAS(7, 1, 5))  return "AVX2";
-    if (HAS(1, 2, 28)) return "AVX+FMA";
-    if (HAS(1, 2, 20)) return "SSE4.2";
-    return "scalar";
-#elif defined(__aarch64__)
-    extern int cpu_arch_has_sve(void);
-    extern const char *cpu_arch_name(void);
-    (void)cpu_arch_init();
-    return cpu_arch_name();
-#elif defined(__riscv)
-    extern const char *cpu_arch_name(void);
-    (void)cpu_arch_init();
-    return cpu_arch_name();
-#else
-    return "scalar";
-#endif
+    switch (cpu_simd_level()) {
+        case SIMD_AVX512: return "AVX-512F";
+        case SIMD_AVX2: return "AVX2+FMA";
+        case SIMD_AVX: return "AVX+FMA";
+        default: return "scalar";
+    }
 }
 
 /* ================================================================ */
@@ -179,77 +150,33 @@ typedef struct {
     void (*add)(float*,const float*,const float*,int);
 } CPUOps;
 
-/* Dispatch function — picks the best SIMD level at runtime via CPUID */
-/* Runtime CPU dispatch: select best SIMD kernel set for this CPU. */
-/* Runtime CPU dispatch: select best SIMD kernels for this CPU. */
 static CPUOps get_ops(void) {
     CPUOps ops = { conv1d_s, convt1d_s, gn_s, snake_s, NULL };
-    
-#if X86_64
-#ifdef __AVX__
-    if (HAS(7, 1, 16)) {
-        /* AVX-512F available */
+#ifdef TSAC_X86_KERNELS
+    switch (cpu_simd_level()) {
 #ifdef __AVX512F__
-        ops.conv1d = conv1d_avx512;
-        ops.conv_transpose1d = convt1d_avx512;
-        ops.snake = snake_avx512;
-        ops.add = add_avx512;
-#else
-        /* AVX-512 detected but not compiled in - fall back to AVX2 */
-        ops.conv1d = conv1d_avx2;
-        ops.conv_transpose1d = convt1d_avx2;
-        ops.snake = snake_avx2;
-        ops.add = add_avx2;
+        case SIMD_AVX512:
+            ops.conv1d = conv1d_avx512;
+            ops.conv_transpose1d = convt1d_avx512;
+            ops.snake = snake_avx512;
+            ops.add = add_avx512;
+            break;
 #endif
-    } else if (HAS(7, 1, 5)) {
-        /* AVX2 available */
-        ops.conv1d = conv1d_avx2;
-        ops.conv_transpose1d = convt1d_avx2;
-        ops.snake = snake_avx2;
-        ops.add = add_avx2;
-    } else if (HAS(1, 2, 28)) {
-        /* AVX + FMA available */
-        ops.conv1d = conv1d_avx;
-        ops.conv_transpose1d = convt1d_avx;
-        ops.snake = snake_avx;
-        ops.add = add_avx;
-    }
-    /* Otherwise keep scalar defaults */
-#endif
-#endif
-
-#ifdef __aarch64__
-    if (cpu_arch_init() == 0) {
-        if (cpu_arch_has_sve()) {
-#ifdef __ARM_FEATURE_SVE
-            ops.conv1d = conv1d_sve;
-            ops.snake = snake_sve;
-            ops.add = add_sve;
-#else
-            ops.conv1d = conv1d_neon;
-            ops.snake = snake_neon;
-            ops.add = add_neon;
-#endif
-        } else {
-            ops.conv1d = conv1d_neon;
-            ops.snake = snake_neon;
-            ops.add = add_neon;
-        }
-        ops.group_norm = group_norm_neon;
+        case SIMD_AVX2:
+            ops.conv1d = conv1d_avx2;
+            ops.conv_transpose1d = convt1d_avx2;
+            ops.snake = snake_avx2;
+            ops.add = add_avx2;
+            break;
+        case SIMD_AVX:
+            ops.conv1d = conv1d_avx;
+            ops.conv_transpose1d = convt1d_avx;
+            ops.snake = snake_avx;
+            ops.add = add_avx;
+            break;
+        default: break;
     }
 #endif
-
-#if RISCV
-    cpu_arch_init();
-    if (riscv_rvv_available()) {
-        ops.conv1d = conv1d_riscv;
-        ops.snake = snake_riscv;
-        ops.add = add_riscv;
-    }
-#endif
-
-    /* AVX-512 conv1d weight gather fix applied (stride-K weight loading) */
-    /* convt1d_avx512 also uses correct [Co][K][Ci] access pattern */
     return ops;
 }
 
