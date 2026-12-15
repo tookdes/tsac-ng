@@ -1,0 +1,141 @@
+#version 450
+layout(local_size_x = 64) in;
+
+/* Exact BF8L matrix multiply with 8-stream register tiling + pre-unpacked shared ivec4 Q cache:
+ * y[b, o] = bf16_rne(sum_g dot_i8_256(w, q) * (ws * qs) + bias[o])
+ * Dispatched with gl_WorkGroupID.x = ceil(out_dim / 64), gl_WorkGroupID.y = ceil(B / 8).
+ * Pre-unpacks Q bytes ONCE per workgroup into 8 KB shared memory, eliminating 89% of bitfieldExtracts.
+ */
+layout(std430, binding = 0) readonly buffer WVals   { uint  w_vals[]; };
+layout(std430, binding = 1) readonly buffer WScales { float w_scales[]; };
+layout(std430, binding = 2) readonly buffer Bias    { float bias[]; };
+layout(std430, binding = 3) readonly buffer QBuf    { uint  q_buf[]; };
+layout(std430, binding = 4) readonly buffer QScales { float q_scales[]; };
+layout(std430, binding = 5) writeonly buffer YOut   { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int out_dim;
+    int ng;       /* in_dim / 256 */
+    int has_bias;
+} pc;
+
+shared ivec4 sh_q[512]; /* 8 streams * 64 ivec4 = 8 KB */
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+ivec4 unpack_i8x4(uint v) {
+    int iv = int(v);
+    return ivec4(
+        bitfieldExtract(iv,  0, 8),
+        bitfieldExtract(iv,  8, 8),
+        bitfieldExtract(iv, 16, 8),
+        bitfieldExtract(iv, 24, 8)
+    );
+}
+
+int idot4(ivec4 a, ivec4 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+void main() {
+    int o = int(gl_GlobalInvocationID.x);
+    int tid = int(gl_LocalInvocationID.x);
+    int b0 = int(gl_WorkGroupID.y) * 8;
+    if (b0 >= pc.B) return;
+
+    int ng = pc.ng;
+    int out_dim = pc.out_dim;
+    int stride_q = ng * 64;
+    bool valid_o = (o < out_dim);
+
+    if (b0 + 8 <= pc.B) {
+        precise float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+        precise float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+
+        for (int g = 0; g < ng; g++) {
+            int go = g * 64;
+            for (int s = 0; s < 8; s++) {
+                sh_q[s * 64 + tid] = unpack_i8x4(q_buf[(b0 + s) * stride_q + go + tid]);
+            }
+            barrier();
+
+            if (valid_o) {
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                int d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+                int w_off = go * out_dim + o;
+                for (int k = 0; k < 64; k++) {
+                    ivec4 wv = unpack_i8x4(w_vals[w_off]);
+                    w_off += out_dim;
+                    d0 += idot4(wv, sh_q[0 * 64 + k]);
+                    d1 += idot4(wv, sh_q[1 * 64 + k]);
+                    d2 += idot4(wv, sh_q[2 * 64 + k]);
+                    d3 += idot4(wv, sh_q[3 * 64 + k]);
+                    d4 += idot4(wv, sh_q[4 * 64 + k]);
+                    d5 += idot4(wv, sh_q[5 * 64 + k]);
+                    d6 += idot4(wv, sh_q[6 * 64 + k]);
+                    d7 += idot4(wv, sh_q[7 * 64 + k]);
+                }
+                float ws = w_scales[g * out_dim + o];
+                precise float s0 = ws * q_scales[(b0 + 0) * ng + g];
+                precise float s1 = ws * q_scales[(b0 + 1) * ng + g];
+                precise float s2 = ws * q_scales[(b0 + 2) * ng + g];
+                precise float s3 = ws * q_scales[(b0 + 3) * ng + g];
+                precise float s4 = ws * q_scales[(b0 + 4) * ng + g];
+                precise float s5 = ws * q_scales[(b0 + 5) * ng + g];
+                precise float s6 = ws * q_scales[(b0 + 6) * ng + g];
+                precise float s7 = ws * q_scales[(b0 + 7) * ng + g];
+                acc0 = fma(float(d0), s0, acc0);
+                acc1 = fma(float(d1), s1, acc1);
+                acc2 = fma(float(d2), s2, acc2);
+                acc3 = fma(float(d3), s3, acc3);
+                acc4 = fma(float(d4), s4, acc4);
+                acc5 = fma(float(d5), s5, acc5);
+                acc6 = fma(float(d6), s6, acc6);
+                acc7 = fma(float(d7), s7, acc7);
+            }
+            barrier();
+        }
+
+        if (valid_o) {
+            if (pc.has_bias != 0) {
+                float bv = bias[o];
+                acc0 = acc0 + bv; acc1 = acc1 + bv; acc2 = acc2 + bv; acc3 = acc3 + bv;
+                acc4 = acc4 + bv; acc5 = acc5 + bv; acc6 = acc6 + bv; acc7 = acc7 + bv;
+            }
+            y_out[(b0 + 0) * out_dim + o] = bf16_rne(acc0);
+            y_out[(b0 + 1) * out_dim + o] = bf16_rne(acc1);
+            y_out[(b0 + 2) * out_dim + o] = bf16_rne(acc2);
+            y_out[(b0 + 3) * out_dim + o] = bf16_rne(acc3);
+            y_out[(b0 + 4) * out_dim + o] = bf16_rne(acc4);
+            y_out[(b0 + 5) * out_dim + o] = bf16_rne(acc5);
+            y_out[(b0 + 6) * out_dim + o] = bf16_rne(acc6);
+            y_out[(b0 + 7) * out_dim + o] = bf16_rne(acc7);
+        }
+    } else if (valid_o) {
+        int rem = pc.B - b0;
+        for (int s = 0; s < rem; s++) {
+            int b = b0 + s;
+            precise float acc = 0.0;
+            int q_row = b * stride_q;
+            int qs_row = b * ng;
+            for (int g = 0; g < ng; g++) {
+                int d = 0;
+                int w_off = (g * 64) * out_dim + o;
+                int qb = q_row + g * 64;
+                for (int k = 0; k < 64; k++) {
+                    d += idot4(unpack_i8x4(w_vals[w_off]), unpack_i8x4(q_buf[qb + k]));
+                    w_off += out_dim;
+                }
+                precise float sc = w_scales[g * out_dim + o] * q_scales[qs_row + g];
+                acc = fma(float(d), sc, acc);
+            }
+            if (pc.has_bias != 0) acc = acc + bias[o];
+            y_out[b * out_dim + o] = bf16_rne(acc);
+        }
+    }
+}

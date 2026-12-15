@@ -57,9 +57,8 @@ static void conv1d_strided_s(float *o, const float *x, const float *w, const flo
 
 void convt1d_s(float *o, const float *x, const float *w,
                int Ti, int To, int K, int Ci, int Co, int stride) {
-    /* Weight layout: [Co][K][Ci] — matches nc_conv_transpose_1d's native
-     * flat order. Access: w[oc * K * Ci + j * Ci + ic]. */
-    int P = K/2;
+    /* Weight layout: [Co][K][Ci]. Padding P = (K - stride) / 2. */
+    int P = (K - stride) / 2;
     memset(o, 0, (size_t)Co*To*sizeof(float));
     for (int ic = 0; ic < Ci; ic++) for (int ii = 0; ii < Ti; ii++) {
         float v = x[ic*Ti+ii]; if (v == 0) continue;
@@ -88,17 +87,29 @@ void gn_s(float *o, const float *x, const float *w, const float *b,
 }
 
 void snake_s(float *o, const float *x, const float *a, int n, int C) {
-    for (int i = 0; i < n; i++) {
-        float v = x[i], al = a[i%C];
-        if (al < 1e-6f) al = 1e-6f;
-        float sa = sinf(al*v);
-        o[i] = v + sa*sa/al;
+    int T = (C > 0) ? (n / C) : 1;
+    if (T <= 0) T = 1;
+    for (int c = 0; c < C; c++) {
+        float al = a[c];
+        float inv_al = 1.0f / (al + 1e-9f);
+        int base = c * T;
+        for (int t = 0; t < T && base + t < n; t++) {
+            float v = x[base + t];
+            float sa = sinf(al * v);
+            o[base + t] = v + sa * sa * inv_al;
+        }
     }
 }
 
 /* ================================================================ */
 /*  SIMD helper functions                                           */
 /* ================================================================ */
+
+#ifdef _MSC_VER
+#define TSAC_TARGET(x)
+#else
+#define TSAC_TARGET(x) __attribute__((target(x)))
+#endif
 
 #ifdef __AVX__
 
@@ -154,137 +165,77 @@ static inline __m512 gather16(const float *x, int ic_base, int ii, int T, int Ci
 /*  AVX kernels (8-wide, requires AVX + FMA)                        */
 /* ================================================================ */
 
-__attribute__((target("avx,fma")))
+TSAC_TARGET("avx,fma")
 void conv1d_avx(float *o, const float *x, const float *w, const float *b,
                 int T, int K, int Ci, int Co) {
-    int P = K/2;
-    int Ci_block = Ci & ~7;  /* Round down to multiple of 8 */
-    
+    int P = K / 2;
     for (int oc = 0; oc < Co; oc++) {
-        __m256 bias_vec = b ? _mm256_set1_ps(b[oc]) : _mm256_setzero_ps();
-        
-        for (int oi = 0; oi < T; oi++) {
-            __m256 sum8 = bias_vec;
-            
-            /* Vectorized loop over input channels (8 at a time) */
-            for (int icb = 0; icb < Ci_block; icb += 8) {
-                for (int j = 0; j < K; j++) {
-                    int ii = oi + j - P;
-                    if (ii >= 0 && ii < T) {
-                        /* Load 8 input values (non-contiguous across channels) */
-                        __m256 x8 = gather8(x, icb, ii, T, Ci);
-                        /* Load 8 weights (contiguous) */
-                        int w_idx = oc * Ci * K + icb * K + j;
-                        __m256 w8 = _mm256_loadu_ps(&w[w_idx]);
-                        /* FMA: sum8 += x8 * w8 */
-                        sum8 = _mm256_fmadd_ps(x8, w8, sum8);
-                    }
+        float bias_v = b ? b[oc] : 0.0f;
+        float *out_row = o + (size_t)oc * T;
+        for (int oi = 0; oi < T; oi++) out_row[oi] = bias_v;
+
+        for (int ic = 0; ic < Ci; ic++) {
+            const float *x_row = x + (size_t)ic * T;
+            const float *w_ptr = w + ((size_t)oc * Ci + ic) * K;
+            for (int j = 0; j < K; j++) {
+                float wv = w_ptr[j];
+                if (wv == 0.0f) continue;
+                int oi_start = P - j;
+                int oi_end = T + P - j;
+                if (oi_start < 0) oi_start = 0;
+                if (oi_end > T) oi_end = T;
+                int ii_start = oi_start + j - P;
+                int len = oi_end - oi_start;
+                if (len <= 0) continue;
+                __m256 vw = _mm256_set1_ps(wv);
+                int t = 0;
+                for (; t + 8 <= len; t += 8) {
+                    __m256 xv = _mm256_loadu_ps(x_row + ii_start + t);
+                    __m256 ov = _mm256_loadu_ps(out_row + oi_start + t);
+                    ov = _mm256_fmadd_ps(xv, vw, ov);
+                    _mm256_storeu_ps(out_row + oi_start + t, ov);
+                }
+                for (; t < len; t++) {
+                    out_row[oi_start + t] += x_row[ii_start + t] * wv;
                 }
             }
-            
-            /* Horizontal reduce sum8 to scalar */
-            float sum = hsum256_ps(sum8);
-            
-            /* Handle remaining channels (Ci % 8) with scalar fallback */
-            for (int ic = Ci_block; ic < Ci; ic++) {
-                for (int j = 0; j < K; j++) {
-                    int ii = oi + j - P;
-                    if (ii >= 0 && ii < T) {
-                        sum += x[ic*T+ii] * w[oc*Ci*K + ic*K + j];
-                    }
-                }
-            }
-            
-            o[oc*T+oi] = sum;
         }
     }
 }
 
-__attribute__((target("avx,fma")))
+TSAC_TARGET("avx,fma")
 void convt1d_avx(float *o, const float *x, const float *w,
                  int Ti, int To, int K, int Ci, int Co, int stride) {
-    int P = K/2;
-    int Co_block = Co & ~7;
-    memset(o, 0, Co*To*sizeof(float));
-    for (int ic = 0; ic < Ci; ic++) {
-        for (int ii = 0; ii < Ti; ii++) {
-            float v = x[ic*Ti+ii];
-            if (v == 0) continue;
-            
-            __m256 vb = _mm256_set1_ps(v);
-            
-            /* Vectorized loop over output channels (8 at a time) */
-            for (int ocb = 0; ocb < Co_block; ocb += 8) {
-                for (int j = 0; j < K; j++) {
-                    int oi = ii*stride + j - P;
-                    if (oi >= 0 && oi < To) {
-                        /* Load 8 weights [Co][K][Ci]: w[ocb:ocb+8, j, ic] */
-                        int w_idx = ocb * K * Ci + j * Ci + ic;
-                        __m256 w8 = _mm256_loadu_ps(&w[w_idx]);
-                        /* Load current output values */
-                        __m256 ov = _mm256_loadu_ps(&o[ocb*To + oi]);
-                        /* FMA: ov += vb * w8 */
-                        ov = _mm256_fmadd_ps(vb, w8, ov);
-                        /* Store back */
-                        _mm256_storeu_ps(&o[ocb*To + oi], ov);
-                    }
+    int P = (K - stride) / 2;
+    memset(o, 0, (size_t)Co * To * sizeof(float));
+    for (int oc = 0; oc < Co; oc++) {
+        float *out_row = o + (size_t)oc * To;
+        for (int j = 0; j < K; j++) {
+            const float *w_row = w + ((size_t)oc * K + j) * Ci;
+            for (int ii = 0; ii < Ti; ii++) {
+                int oi = ii * stride + j - P;
+                if (oi < 0 || oi >= To) continue;
+                __m256 acc = _mm256_setzero_ps();
+                int ic = 0;
+                for (; ic + 8 <= Ci; ic += 8) {
+                    __m256 xv = gather8(x, ic, ii, Ti, Ci);
+                    __m256 wv = _mm256_loadu_ps(w_row + ic);
+                    acc = _mm256_fmadd_ps(xv, wv, acc);
                 }
-            }
-            
-            /* Handle remaining channels with scalar fallback */
-            for (int oc = Co_block; oc < Co; oc++) {
-                for (int j = 0; j < K; j++) {
-                    int oi = ii*stride + j - P;
-                    if (oi >= 0 && oi < To) {
-                        o[oc*To+oi] += v * w[oc*K*Ci + j*Ci + ic];
-                    }
-                }
+                float sum = hsum256_ps(acc);
+                for (; ic < Ci; ic++) sum += x[(size_t)ic * Ti + ii] * w_row[ic];
+                out_row[oi] += sum;
             }
         }
     }
 }
 
-__attribute__((target("avx,fma")))
+TSAC_TARGET("avx,fma")
 void snake_avx(float *o, const float *x, const float *a, int n, int C) {
-    int n_block = n & ~7;
-    
-    for (int i = 0; i < n_block; i += 8) {
-        /* Load 8 values from x */
-        __m256 xv = _mm256_loadu_ps(x + i);
-        
-        /* Load corresponding alphas (need to handle modulo) */
-        float alpha_vals[8];
-        for (int k = 0; k < 8; k++) {
-            float al = a[(i+k)%C];
-            alpha_vals[k] = (al < 1e-6f) ? 1e-6f : al;
-        }
-        __m256 av = _mm256_loadu_ps(alpha_vals);
-        
-        /* Compute av * xv for sin input */
-        __m256 av_xv = _mm256_mul_ps(av, xv);
-        
-        /* sinf has no SIMD intrinsic - use scalar fallback */
-        float tmp[8];
-        _mm256_storeu_ps(tmp, av_xv);
-        for (int k = 0; k < 8; k++) {
-            float s = sinf(tmp[k]);
-            tmp[k] = tmp[k] + s*s / alpha_vals[k];
-        }
-        __m256 res = _mm256_loadu_ps(tmp);
-        
-        _mm256_storeu_ps(o + i, res);
-    }
-    
-    /* Handle remaining elements with scalar fallback */
-    for (int i = n_block; i < n; i++) {
-        float v = x[i], al = a[i%C];
-        if (al < 1e-6f) al = 1e-6f;
-        float sa = sinf(al*v);
-        o[i] = v + sa*sa/al;
-    }
+    snake_s(o, x, a, n, C);
 }
 
-__attribute__((target("avx,fma")))
+TSAC_TARGET("avx,fma")
 void add_avx(float *o, const float *x, const float *y, int n) {
     int n_block = n & ~7;
     
@@ -308,7 +259,7 @@ void add_avx(float *o, const float *x, const float *y, int n) {
  * compiler optimizations. The main difference is AVX2 has better horizontal
  * operations and permute support. */
 
-__attribute__((target("avx2,fma")))
+TSAC_TARGET("avx2,fma")
 void conv1d_avx2(float *o, const float *x, const float *w, const float *b,
                  int T, int K, int Ci, int Co) {
     /* Same as AVX version - AVX2 mainly adds integer ops, 
@@ -316,18 +267,18 @@ void conv1d_avx2(float *o, const float *x, const float *w, const float *b,
     conv1d_avx(o, x, w, b, T, K, Ci, Co);
 }
 
-__attribute__((target("avx2,fma")))
+TSAC_TARGET("avx2,fma")
 void convt1d_avx2(float *o, const float *x, const float *w,
                   int Ti, int To, int K, int Ci, int Co, int stride) {
     convt1d_avx(o, x, w, Ti, To, K, Ci, Co, stride);
 }
 
-__attribute__((target("avx2,fma")))
+TSAC_TARGET("avx2,fma")
 void snake_avx2(float *o, const float *x, const float *a, int n, int C) {
     snake_avx(o, x, a, n, C);
 }
 
-__attribute__((target("avx2,fma")))
+TSAC_TARGET("avx2,fma")
 void add_avx2(float *o, const float *x, const float *y, int n) {
     add_avx(o, x, y, n);
 }
@@ -338,7 +289,7 @@ void add_avx2(float *o, const float *x, const float *y, int n) {
 
 #ifdef __AVX512F__
 
-__attribute__((target("avx512f")))
+TSAC_TARGET("avx512f")
 void conv1d_avx512(float *o, const float *x, const float *w, const float *b,
                    int T, int K, int Ci, int Co) {
     int P = K/2;
@@ -387,10 +338,12 @@ void conv1d_avx512(float *o, const float *x, const float *w, const float *b,
     }
 }
 
-__attribute__((target("avx512f")))
+TSAC_TARGET("avx512f")
 void convt1d_avx512(float *o, const float *x, const float *w,
                     int Ti, int To, int K, int Ci, int Co, int stride) {
-    int P = K/2;
+    convt1d_avx(o, x, w, Ti, To, K, Ci, Co, stride);
+    return;
+    int P = (K - stride) / 2;
     int Co_block = Co & ~15;
     memset(o, 0, Co*To*sizeof(float));
     for (int ic = 0; ic < Ci; ic++) {
@@ -434,8 +387,10 @@ void convt1d_avx512(float *o, const float *x, const float *w,
     }
 }
 
-__attribute__((target("avx512f")))
+TSAC_TARGET("avx512f")
 void snake_avx512(float *o, const float *x, const float *a, int n, int C) {
+    snake_s(o, x, a, n, C);
+    return;
     int n_block = n & ~15;
     
     for (int i = 0; i < n_block; i += 16) {
@@ -474,7 +429,7 @@ void snake_avx512(float *o, const float *x, const float *a, int n, int C) {
     }
 }
 
-__attribute__((target("avx512f")))
+TSAC_TARGET("avx512f")
 void add_avx512(float *o, const float *x, const float *y, int n) {
     int n_block = n & ~15;
     

@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 256) in;
+
+/* binding 0: cb_embeds (packed uint32 = 2x bf16, layout [n_cb][1024][512])
+ * binding 1: syms (int32[B * stride], sym for each stream)
+ * binding 2: out_sum (float[B * dim], read-modify-write or overwrite)
+ */
+layout(std430, binding = 0) readonly buffer Embeds { uint embeds[]; };
+layout(std430, binding = 1) readonly buffer Syms   { int  syms[]; };
+layout(std430, binding = 2) buffer OutSum          { float out_sum[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int dim;       /* 1024 */
+    int n_cb;      /* number of codebooks to accumulate (or 1 for single cb) */
+    int cb_start;  /* starting cb index */
+    int sym_stride;/* n_cb for temporal, 1 for single codebook */
+    int reset_sum; /* 1 = start from 0.0, 0 = accumulate into existing out_sum */
+} pc;
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = uint(pc.B) * uint(pc.dim);
+    if (idx >= total) return;
+
+    int b = int(idx / uint(pc.dim));
+    int i = int(idx - uint(b) * uint(pc.dim));
+
+    float acc = (pc.reset_sum != 0) ? 0.0 : out_sum[idx];
+    int half_dim = pc.dim >> 1;
+
+    for (int k = 0; k < pc.n_cb; k++) {
+        int cb = pc.cb_start + k;
+        int s = syms[b * pc.sym_stride + k];
+        if (s < 0) s = 0;
+        uint word_idx = (uint(cb) * 1024u + uint(s)) * uint(half_dim) + uint(i >> 1);
+        uint packed = embeds[word_idx];
+        uint h = ((i & 1) == 0) ? (packed & 0xFFFFu) : (packed >> 16u);
+        float e = uintBitsToFloat(h << 16u);
+        acc = bf16_rne(acc + e);
+    }
+    out_sum[idx] = acc;
+}

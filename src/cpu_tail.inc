@@ -61,7 +61,7 @@
                 float val = tanhf(output[c * cur_frames + discard_samples + s]);
                 if (val > 1.0f) { val = 1.0f; clipped++; }
                 if (val < -1.0f) { val = -1.0f; clipped++; }
-                pcm[c * n_samples + final_s] = val;
+                pcm[final_s * ch + c] = val;
             }
         }
         DBG("[DEBUG] Clipped samples: %d/%d\n", clipped, max_s * ch);

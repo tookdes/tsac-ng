@@ -42,6 +42,18 @@ int  tsac_vk_decode(void *priv, void *model,
                      int n_codebooks, int block_len, int channels,
                      float *pcm, int n_samples);
 void tsac_vk_shutdown(void *priv);
+int  tsac_vk_normal_decode(void *vk_priv,
+                           const uint8_t *compressed, size_t comp_len,
+                           const void *tf_ptr,
+                           int n_frames, int n_cb,
+                           int n_streams, int n_ch_streams,
+                           uint32_t expected_crc, int check_crc,
+                           int **indices_out, int *out_frames);
+int  tsac_vk_normal_encode(void *vk_priv,
+                           const int *indices, int n_frames, int n_cb,
+                           const void *tf_ptr, int n_streams,
+                           uint8_t **payload_out, size_t *payload_len,
+                           uint32_t *crc_out);
 
 /* LLVM JIT backend (experimental) */
 int  tsac_llvm_init(void **priv);

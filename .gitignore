@@ -34,10 +34,14 @@ Thumbs.db
 *.opus
 models/
 
-# Temp
+# Temp & local test / reference data
 /tmp/
 *.wav
 *.pcm
+*.tsac
+build_test/
+TSAC/
+src/vulkan/shaders/*.spv
 
 # AI-LTC state (local only, not versioned)
 .ai/

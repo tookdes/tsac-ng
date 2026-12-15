@@ -21,8 +21,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+struct option { const char *name; int has_arg; int *flag; int val; };
+#define no_argument       0
+#define required_argument 1
+static char *optarg = NULL;
+static int optind = 1;
+static int getopt_long(int argc, char *const argv[], const char *optstring,
+                       const struct option *longopts, int *longindex) {
+    if (optind >= argc) return -1;
+    const char *arg = argv[optind];
+    if (!arg || arg[0] != '-' || arg[1] == '\0') return -1;
+    if (strcmp(arg, "--") == 0) { optind++; return -1; }
+    if (arg[1] == '-') {
+        const char *name = arg + 2;
+        for (int i = 0; longopts && longopts[i].name; i++) {
+            size_t nlen = strlen(longopts[i].name);
+            if (strncmp(name, longopts[i].name, nlen) == 0 &&
+                (name[nlen] == '\0' || name[nlen] == '=')) {
+                if (longindex) *longindex = i;
+                optind++;
+                if (longopts[i].has_arg == required_argument) {
+                    if (name[nlen] == '=') optarg = (char *)(name + nlen + 1);
+                    else if (optind < argc) optarg = argv[optind++];
+                    else return '?';
+                }
+                return longopts[i].val;
+            }
+        }
+        optind++;
+        return '?';
+    }
+    char c = arg[1];
+    const char *p = strchr(optstring, c);
+    optind++;
+    if (!p) return '?';
+    if (p[1] == ':') {
+        if (arg[2] != '\0') optarg = (char *)(arg + 2);
+        else if (optind < argc) optarg = argv[optind++];
+        else return '?';
+    }
+    return (int)c;
+}
+#else
 #include <unistd.h>
 #include <getopt.h>
+#endif
 
 static void print_usage(const char *prog)
 {
@@ -61,6 +106,7 @@ static void print_usage(const char *prog)
 /* Search common paths for the DAC model binary file. */
 static const char *find_model_dir_(void) {
     static const char *search_paths[] = {
+        "TSAC",
         "models/tsac",
         "/usr/share/tsac",
         "/usr/lib/tsac",
@@ -95,8 +141,13 @@ static int execute_command(TSACContext *ctx, const char *cmd,
     } else if (cmd[0] == 't') {
         if (verbose) fprintf(stderr, "Round-trip test: %s -> (compress) -> (decompress) -> %s\n",
                              infile, outfile);
+#ifdef _WIN32
+        char tmp_path[256] = "tsac_rt_tmp.tsac";
+        int tmp_fd = 0;
+#else
         char tmp_path[] = "/tmp/tsac_rt_XXXXXX";
         int tmp_fd = mkstemp(tmp_path);
+#endif
 #include "main_helpers.inc"
             batch_size = (int)strtol(optarg, NULL, 10);
             break;
@@ -189,9 +240,10 @@ static int execute_command(TSACContext *ctx, const char *cmd,
 
     if (separate_channels)  fputs("Warning: --separate-channels not yet implemented\n", stderr);
     if (force_channels)     fputs("Warning: --force-channels not yet implemented\n", stderr);
-    if (fast_mode)          fputs("Warning: --fast (transformer) mode not yet implemented\n", stderr);
-    if (trf_model_path)     fputs("Warning: --trf-model not yet implemented\n", stderr);
     if (batch_size)         fputs("Warning: --batch-size not yet implemented\n", stderr);
+
+    tsac_set_fast_mode(ctx, fast_mode);
+    if (trf_model_path) tsac_set_trf_model(ctx, trf_model_path);
 
     int ret = execute_command(ctx, cmd, infile, outfile, n_codebooks, verbose);
 

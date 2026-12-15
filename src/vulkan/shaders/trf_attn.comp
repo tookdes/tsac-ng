@@ -1,0 +1,186 @@
+#version 450
+layout(local_size_x = 64) in;
+
+/* Exact 64-tile FlashAttention matching libnc.dll cpu_fused_attention (BF16).
+ * Supports d_head = 64 or 128 (2 dims/thread when d_head == 128).
+ * 1 workgroup per (h, b): gl_WorkGroupID.x = h (0..n_head-1), gl_WorkGroupID.y = b (0..B-1).
+ */
+layout(std430, binding = 0) readonly buffer QKV    { float qkv[]; };
+layout(std430, binding = 1) readonly buffer KCache { uint  k_cache[]; };
+layout(std430, binding = 2) readonly buffer VCache { uint  v_cache[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float ao_out[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int d_model;         /* 512 */
+    int n_head;          /* 4 */
+    int d_head;          /* 128 (or 64) */
+    int seq_len;         /* pos + 1 */
+    int max_seq;         /* 1024 or n_codebooks */
+    int layer_idx;
+    int force_bf16_tile;
+} pc;
+
+shared float sh_q[128];
+shared float sh_sc[64];
+shared float sh_red[64];
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+float nc_expf(float x) {
+    x = clamp(x, -88.0, 87.0);
+    const float c_log2e = uintBitsToFloat(0x3fb8aa3bu);
+    const float c_ln2hi = uintBitsToFloat(0x3f318000u);
+    const float c_ln2lo = uintBitsToFloat(0xb95e8083u);
+    int n = int(roundEven(x * c_log2e));
+    float fn = float(n);
+    precise float r = fma(-fn, c_ln2hi, x);
+    r = fma(-fn, c_ln2lo, r);
+    precise float p = uintBitsToFloat(0x39500d01u);
+    p = fma(p, r, uintBitsToFloat(0x3ab60b61u));
+    p = fma(p, r, uintBitsToFloat(0x3c088889u));
+    p = fma(p, r, uintBitsToFloat(0x3d2aaaabu));
+    p = fma(p, r, uintBitsToFloat(0x3e2aaaabu));
+    p = fma(p, r, 0.5);
+    precise float rr = r * r;
+    p = fma(p, rr, r) + 1.0;
+    uint u = floatBitsToUint(p) + (uint(n) << 23u);
+    return uintBitsToFloat(u);
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x; /* 0..63 */
+    if (h >= uint(pc.n_head) || b >= uint(pc.B)) return;
+
+    uint dh = uint(pc.d_head);
+    uint half_dm = uint(pc.d_model >> 1);
+    uint half_dh = dh >> 1u;
+    uint head_half = (h * dh) >> 1u;
+    uint kv_base = (uint(pc.layer_idx) * uint(pc.B) + b) * uint(pc.max_seq) * half_dm + head_half;
+    uint q_base = b * uint(pc.d_model * 3) + h * dh;
+
+    sh_q[tid] = qkv[q_base + tid];
+    if (tid + 64u < dh) {
+        sh_q[tid + 64u] = qkv[q_base + tid + 64u];
+    }
+    barrier();
+
+    precise float fdh = float(pc.d_head);
+    precise float sq0 = sqrt(fdh);
+    precise float sq_dh = fma(fma(-sq0, sq0, fdh), 0.5 / sq0, sq0);
+    precise float isq0 = 1.0 / sq_dh;
+    precise float isq1 = fma(fma(-isq0, sq_dh, 1.0), isq0, isq0);
+    precise float inv_sqrt = fma(fma(-isq1, sq_dh, 1.0), isq0, isq1);
+    precise float m_cur = -1e38;
+    precise float l_cur = 0.0;
+    precise float oh_d0 = 0.0;
+    precise float oh_d1 = 0.0;
+    bool has_d1 = (tid + 64u < dh);
+
+    for (int t0 = 0; t0 < pc.seq_len; t0 += 64) {
+        int tile_len = pc.seq_len - t0;
+        if (tile_len > 64) tile_len = 64;
+
+        precise float s_val = -1e38;
+        if (int(tid) < tile_len) {
+            uint k_row = kv_base + uint(t0 + int(tid)) * half_dm;
+            precise float dot = 0.0;
+            for (uint p = 0u; p < half_dh; p++) {
+                uint packed = k_cache[k_row + p];
+                float k0 = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+                float k1 = uintBitsToFloat(packed & 0xFFFF0000u);
+                dot = fma(sh_q[p * 2u], k0, dot);
+                dot = fma(sh_q[p * 2u + 1u], k1, dot);
+            }
+            s_val = dot * inv_sqrt;
+            sh_sc[tid] = s_val;
+        }
+        sh_red[tid] = s_val;
+        barrier();
+
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                sh_red[tid] = max(sh_red[tid], sh_red[tid + stride]);
+            }
+            barrier();
+        }
+        precise float m_blk = sh_red[0];
+        barrier();
+
+        float e_val = 0.0;
+        if (int(tid) < tile_len) {
+            e_val = nc_expf(sh_sc[tid] - m_blk);
+            sh_sc[tid] = e_val;
+        }
+        sh_red[tid] = e_val;
+        barrier();
+
+        for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+            uint idx = tid * (stride << 1u);
+            if (idx + stride < 64u) {
+                sh_red[idx] = sh_red[idx] + sh_red[idx + stride];
+            }
+            barrier();
+        }
+        precise float l_blk = sh_red[0];
+
+        precise float delta = -abs(m_blk - m_cur);
+        precise float alpha = nc_expf(delta);
+        precise float scale_old, scale_new;
+        if (m_cur > m_blk) {
+            scale_old = 1.0;
+            scale_new = alpha;
+        } else {
+            scale_old = alpha;
+            scale_new = 1.0;
+            m_cur = m_blk;
+        }
+        l_cur = fma(l_blk, scale_new, l_cur * scale_old);
+
+        uint pair0 = tid >> 1u;
+        uint pair1 = (tid + 64u) >> 1u;
+        bool is_hi = ((tid & 1u) != 0u);
+        precise float acc0 = 0.0;
+        precise float acc1 = 0.0;
+        for (int j = 0; j < tile_len; j++) {
+            uint row = kv_base + uint(t0 + j) * half_dm;
+            float w = sh_sc[j];
+            uint p0 = v_cache[row + pair0];
+            float v0 = is_hi ? uintBitsToFloat(p0 & 0xFFFF0000u)
+                             : uintBitsToFloat((p0 & 0xFFFFu) << 16u);
+            acc0 = fma(w, v0, acc0);
+            if (has_d1) {
+                uint p1 = v_cache[row + pair1];
+                float v1 = is_hi ? uintBitsToFloat(p1 & 0xFFFF0000u)
+                                 : uintBitsToFloat((p1 & 0xFFFFu) << 16u);
+                acc1 = fma(w, v1, acc1);
+            }
+        }
+
+        if (pc.force_bf16_tile == 0 && pc.seq_len <= 64) {
+            oh_d0 = acc0;
+            if (has_d1) oh_d1 = acc1;
+        } else {
+            oh_d0 = fma(bf16_rne(acc0), scale_new, oh_d0 * scale_old);
+            if (has_d1) oh_d1 = fma(bf16_rne(acc1), scale_new, oh_d1 * scale_old);
+        }
+        barrier();
+    }
+
+    precise float inv0 = 1.0 / l_cur;
+    precise float inv1 = fma(fma(-inv0, l_cur, 1.0), inv0, inv0);
+    precise float inv_l = fma(fma(-inv1, l_cur, 1.0), inv0, inv1);
+    uint o_base = b * uint(pc.d_model) + h * dh;
+    precise float o0 = oh_d0 * inv_l;
+    ao_out[o_base + tid] = bf16_rne(o0);
+    if (has_d1) {
+        precise float o1 = oh_d1 * inv_l;
+        ao_out[o_base + tid + 64u] = bf16_rne(o1);
+    }
+}

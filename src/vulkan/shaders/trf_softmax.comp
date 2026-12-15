@@ -1,0 +1,106 @@
+#version 450
+layout(local_size_x = 256) in;
+
+/* Exact softmax_bf16 for vocab = 1024 (1 workgroup per stream b, 4 elems/thread).
+ * Exact balanced binary-tree sum matching rc_vec_sum_f32.
+ */
+layout(std430, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, binding = 1) writeonly buffer Probs { float probs[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int vocab; /* 1024 */
+} pc;
+
+shared float sh[1024];
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+float nc_expf(float x) {
+    x = clamp(x, -88.0, 87.0);
+    const float c_log2e = uintBitsToFloat(0x3fb8aa3bu);
+    const float c_ln2hi = uintBitsToFloat(0x3f318000u);
+    const float c_ln2lo = uintBitsToFloat(0xb95e8083u);
+    int n = int(roundEven(x * c_log2e));
+    float fn = float(n);
+    precise float r = fma(-fn, c_ln2hi, x);
+    r = fma(-fn, c_ln2lo, r);
+    precise float p = uintBitsToFloat(0x39500d01u);
+    p = fma(p, r, uintBitsToFloat(0x3ab60b61u));
+    p = fma(p, r, uintBitsToFloat(0x3c088889u));
+    p = fma(p, r, uintBitsToFloat(0x3d2aaaabu));
+    p = fma(p, r, uintBitsToFloat(0x3e2aaaabu));
+    p = fma(p, r, 0.5);
+    precise float rr = r * r;
+    p = fma(p, rr, r) + 1.0;
+    uint u = floatBitsToUint(p) + (uint(n) << 23u);
+    return uintBitsToFloat(u);
+}
+
+void main() {
+    int b = int(gl_WorkGroupID.x);
+    if (b >= pc.B) return;
+    uint tid = gl_LocalInvocationID.x; /* 0..255 */
+    int base = b * pc.vocab;
+
+    /* Load 4 elements per thread */
+    float v0 = logits[base + int(tid)];
+    float v1 = logits[base + int(tid + 256u)];
+    float v2 = logits[base + int(tid + 512u)];
+    float v3 = logits[base + int(tid + 768u)];
+
+    sh[tid] = max(max(v0, v1), max(v2, v3));
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+        barrier();
+    }
+    float max_v = sh[0];
+    barrier();
+
+    float e0 = nc_expf(v0 - max_v);
+    float e1 = nc_expf(v1 - max_v);
+    float e2 = nc_expf(v2 - max_v);
+    float e3 = nc_expf(v3 - max_v);
+
+    sh[tid]        = e0;
+    sh[tid + 256u] = e1;
+    sh[tid + 512u] = e2;
+    sh[tid + 768u] = e3;
+    barrier();
+
+    /* Exact 1024-element balanced binary tree sum matching rc_vec_sum_f32 */
+    /* First two levels (stride 1, 2) do 2 pairs per thread */
+    {
+        uint i0 = tid * 2u;
+        uint i1 = (tid + 256u) * 2u;
+        sh[i0] = sh[i0] + sh[i0 + 1u];
+        sh[i1] = sh[i1] + sh[i1 + 1u];
+    }
+    barrier();
+    for (uint s = 2u; s < 1024u; s <<= 1u) {
+        uint idx = tid * (s << 1u);
+        if (idx + s < 1024u) {
+            sh[idx] = sh[idx] + sh[idx + s];
+        }
+        barrier();
+    }
+
+    precise float s0 = sh[0];
+    precise float inv0 = 1.0 / s0;
+    precise float inv1 = fma(fma(-inv0, s0, 1.0), inv0, inv0);
+    precise float inv_sum = fma(fma(-inv1, s0, 1.0), inv0, inv1);
+    precise float p0 = e0 * inv_sum;
+    precise float p1 = e1 * inv_sum;
+    precise float p2 = e2 * inv_sum;
+    precise float p3 = e3 * inv_sum;
+    probs[base + int(tid)]        = bf16_rne(p0);
+    probs[base + int(tid + 256u)] = bf16_rne(p1);
+    probs[base + int(tid + 512u)] = bf16_rne(p2);
+    probs[base + int(tid + 768u)] = bf16_rne(p3);
+}

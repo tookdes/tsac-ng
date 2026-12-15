@@ -1,0 +1,75 @@
+#version 450
+layout(local_size_x = 256) in;
+
+/* 1 workgroup per stream b (B workgroups total), handles d = 512 (2 elems/thread).
+ * Exact balanced binary-tree sum matching rc_vec_sum_f32.
+ */
+layout(std430, binding = 0) readonly buffer InBuf  { float x_in[]; };
+layout(std430, binding = 1) readonly buffer Gamma  { float g[]; };
+layout(std430, binding = 2) readonly buffer Beta   { float b_w[]; };
+layout(std430, binding = 3) writeonly buffer OutBuf { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int d; /* 512 */
+} pc;
+
+shared float sh_sum[512];
+shared float sh_sq[512];
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+void main() {
+    int b = int(gl_WorkGroupID.x);
+    if (b >= pc.B) return;
+    uint tid = gl_LocalInvocationID.x;
+    int base = b * pc.d;
+
+    uint i0 = tid;
+    uint i1 = tid + 256u;
+    float v0 = (i0 < uint(pc.d)) ? x_in[base + int(i0)] : 0.0;
+    float v1 = (i1 < uint(pc.d)) ? x_in[base + int(i1)] : 0.0;
+
+    sh_sum[i0] = v0;
+    sh_sum[i1] = v1;
+    sh_sq[i0]  = v0 * v0;
+    sh_sq[i1]  = v1 * v1;
+    barrier();
+
+    /* Exact binary tree reduction matching rc_vec_sum_f32 (stride 1, 2, 4, ..., 256) */
+    for (uint s = 1u; s < 512u; s <<= 1u) {
+        uint idx = tid * (s << 1u);
+        if (idx + s < 512u) {
+            sh_sum[idx] = sh_sum[idx] + sh_sum[idx + s];
+            sh_sq[idx]  = sh_sq[idx]  + sh_sq[idx + s];
+        }
+        barrier();
+    }
+
+    precise float inv_d = 1.0 / float(pc.d);
+    precise float mean = inv_d * sh_sum[0];
+    precise float neg_mean = -mean;
+    precise float var = fma(mean, neg_mean, sh_sq[0] * inv_d);
+    precise float v_eps = var + 1e-5;
+    precise float sd0 = sqrt(v_eps);
+    precise float sd = fma(fma(-sd0, sd0, v_eps), 0.5 / sd0, sd0);
+    precise float inv0 = 1.0 / sd;
+    precise float inv1 = fma(fma(-inv0, sd, 1.0), inv0, inv0);
+    precise float inv_std = fma(fma(-inv1, sd, 1.0), inv0, inv1);
+    precise float b_shift = neg_mean * inv_std;
+
+    if (i0 < uint(pc.d)) {
+        precise float n0 = fma(inv_std, v0, b_shift);
+        precise float y0 = fma(n0, g[i0], b_w[i0]);
+        y_out[base + int(i0)] = bf16_rne(y0);
+    }
+    if (i1 < uint(pc.d)) {
+        precise float n1 = fma(inv_std, v1, b_shift);
+        precise float y1 = fma(n1, g[i1], b_w[i1]);
+        y_out[base + int(i1)] = bf16_rne(y1);
+    }
+}

@@ -18,6 +18,7 @@ typedef struct {
     uint8_t *data;
     int      data_size;
     int      elem_size;
+    uint32_t nc_type;    /* libnc item type: 0=F32, 1=BF16, 11=BF8(gs=32), 14=BF8L(gs=256) */
     void    *dev;        /* HIP/CUDA device pointer */
     float   *dev_f32;    /* dequantized fp32 device ptr */
 } DACTensor;

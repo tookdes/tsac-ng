@@ -2,7 +2,11 @@
             fprintf(stderr, "Error: cannot create temp file\n");
             return 1;
         }
+#ifndef _WIN32
         if (close(tmp_fd) != 0) {}
+#else
+        (void)tmp_fd;
+#endif
         ret = tsac_compress_file(ctx, infile, tmp_path, n_codebooks);
         if (ret == TSAC_OK)
             ret = tsac_decompress_file(ctx, tmp_path, outfile);

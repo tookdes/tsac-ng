@@ -1,0 +1,73 @@
+#version 450
+layout(local_size_x = 64) in;
+
+/* Quantize x[B * in_dim] to packed int8 (uint32 = 4x int8) + BF16 scales[B * ng].
+ * 1 workgroup per (b, g), group size = 256, 64 threads (4 elements = 1 uint32 per thread).
+ */
+layout(std430, binding = 0) readonly buffer InBuf    { float x_in[]; };
+layout(std430, binding = 1) writeonly buffer QOut    { uint  q_out[]; };
+layout(std430, binding = 2) writeonly buffer ScOut   { float sc_out[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int ng; /* in_dim / 256 */
+} pc;
+
+shared float sh_max[64];
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+void main() {
+    int wg = int(gl_WorkGroupID.x);
+    int total_g = pc.B * pc.ng;
+    if (wg >= total_g) return;
+
+    uint tid = gl_LocalInvocationID.x; /* 0..63 */
+    int base = wg * 256 + int(tid) * 4;
+
+    float v0 = x_in[base + 0];
+    float v1 = x_in[base + 1];
+    float v2 = x_in[base + 2];
+    float v3 = x_in[base + 3];
+
+    float m = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+    sh_max[tid] = m;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
+        barrier();
+    }
+
+    float amax = sh_max[0];
+    precise float q_sc0 = amax / 127.0;
+    precise float inv127 = 1.0 / 127.0;
+    precise float q_sc1 = fma(fma(-q_sc0, 127.0, amax), inv127, q_sc0);
+    precise float q_sc2 = fma(fma(-q_sc1, 127.0, amax), inv127, q_sc1);
+    float sc = bf16_rne(q_sc2);
+    if (tid == 0u) sc_out[wg] = sc;
+
+    uint packed = 0u;
+    if (sc != 0.0) {
+        precise float inv0 = 1.0 / sc;
+        precise float inv1 = fma(fma(-inv0, sc, 1.0), inv0, inv0);
+        precise float inv  = fma(fma(-inv1, sc, 1.0), inv0, inv1);
+        precise float p0 = v0 * inv;
+        precise float p1 = v1 * inv;
+        precise float p2 = v2 * inv;
+        precise float p3 = v3 * inv;
+        int q0 = clamp(int(roundEven(p0)), -128, 127);
+        int q1 = clamp(int(roundEven(p1)), -128, 127);
+        int q2 = clamp(int(roundEven(p2)), -128, 127);
+        int q3 = clamp(int(roundEven(p3)), -128, 127);
+        packed = (uint(q0) & 0xFFu)
+               | ((uint(q1) & 0xFFu) << 8u)
+               | ((uint(q2) & 0xFFu) << 16u)
+               | ((uint(q3) & 0xFFu) << 24u);
+    }
+    q_out[wg * 64 + int(tid)] = packed;
+}

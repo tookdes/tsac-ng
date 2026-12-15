@@ -1,0 +1,71 @@
+#version 450
+layout(local_size_x = 256) in;
+
+/* Elementwise BF16 ops:
+ * op = 0: gelu_bf16 in-place on buf0[0..n-1]
+ * op = 1: add_bf16: buf0[i] = bf16_rne(buf0[i] + buf1[i])
+ * op = 2: add_wpe_bf16: buf0[b*dm + i] = bf16_rne(buf0[b*dm + i] + buf1[cb*dm + i])
+ */
+layout(std430, binding = 0) buffer Buf0          { float a[]; };
+layout(std430, binding = 1) readonly buffer Buf1 { float b_in[]; };
+
+layout(push_constant) uniform PC {
+    int op;
+    int n;      /* total elements B * dim */
+    int dim;    /* d_model for op=2 */
+    int cb;     /* cb index for op=2 */
+} pc;
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+float nc_expf(float x) {
+    x = clamp(x, -88.0, 87.0);
+    const float c_log2e = uintBitsToFloat(0x3fb8aa3bu);
+    const float c_ln2hi = uintBitsToFloat(0x3f318000u);
+    const float c_ln2lo = uintBitsToFloat(0xb95e8083u);
+    int n = int(roundEven(x * c_log2e));
+    float fn = float(n);
+    precise float r = fma(-fn, c_ln2hi, x);
+    r = fma(-fn, c_ln2lo, r);
+    precise float p = uintBitsToFloat(0x39500d01u);
+    p = fma(p, r, uintBitsToFloat(0x3ab60b61u));
+    p = fma(p, r, uintBitsToFloat(0x3c088889u));
+    p = fma(p, r, uintBitsToFloat(0x3d2aaaabu));
+    p = fma(p, r, uintBitsToFloat(0x3e2aaaabu));
+    p = fma(p, r, 0.5);
+    precise float rr = r * r;
+    p = fma(p, rr, r) + 1.0;
+    uint u = floatBitsToUint(p) + (uint(n) << 23u);
+    return uintBitsToFloat(u);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(pc.n)) return;
+
+    if (pc.op == 0) {
+        const float c0 = uintBitsToFloat(0x3d122279u);
+        const float c1 = uintBitsToFloat(0x3f4c422au);
+        precise float z = a[idx];
+        precise float t = fma(z * c0, z, c1);
+        precise float u = (t * z) * (-2.0);
+        precise float e = nc_expf(u);
+        precise float den = 1.0 + e;
+        precise float q0 = 2.0 / den;
+        precise float inv_d = 1.0 / den;
+        precise float q1 = fma(fma(-q0, den, 2.0), inv_d, q0);
+        precise float q2 = fma(fma(-q1, den, 2.0), inv_d, q1);
+        precise float th = q2 + (-1.0);
+        precise float out_v = (th + 1.0) * (z * 0.5);
+        a[idx] = bf16_rne(out_v);
+    } else if (pc.op == 1) {
+        a[idx] = bf16_rne(a[idx] + b_in[idx]);
+    } else if (pc.op == 2) {
+        uint col = idx % uint(pc.dim);
+        a[idx] = bf16_rne(a[idx] + b_in[uint(pc.cb) * uint(pc.dim) + col]);
+    }
+}

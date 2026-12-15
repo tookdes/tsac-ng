@@ -26,8 +26,8 @@ static void conv1d_parallel(void (*kern)(float*,const float*,const float*,const 
         return;
     }
     int nt = (n_threads < Co) ? n_threads : Co;
-    pthread_t *tid = (pthread_t *)alloca(nt * sizeof(pthread_t));
-    Conv1dJob jobs[nt];
+    tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
+    Conv1dJob *jobs = (Conv1dJob *)malloc((size_t)nt * sizeof(Conv1dJob));
     int per = (Co + nt - 1) / nt;
     for (int t = 0; t < nt; t++) {
         jobs[t] = (Conv1dJob){
@@ -37,9 +37,11 @@ static void conv1d_parallel(void (*kern)(float*,const float*,const float*,const 
             .T = T, .K = K, .Ci = Ci, .Co = Co,
             .kernel = kern
         };
-        pthread_create(&tid[t], NULL, conv1d_thread, &jobs[t]);
+        tsac_thread_create(&tid[t], conv1d_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) pthread_join(tid[t], NULL);
+    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    free(tid);
+    free(jobs);
 }
 
 /* Thread worker: conv_transpose parallel over output channels */
@@ -76,8 +78,8 @@ static void convt1d_parallel(void (*kern)(float*,const float*,const float*,int,i
         return;
     }
     int nt = (n_threads < Co) ? n_threads : Co;
-    pthread_t *tid = (pthread_t *)alloca(nt * sizeof(pthread_t));
-    Convt1dJob jobs[nt];
+    tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
+    Convt1dJob *jobs = (Convt1dJob *)malloc((size_t)nt * sizeof(Convt1dJob));
     int per = (Co + nt - 1) / nt;
     for (int t = 0; t < nt; t++) {
         jobs[t] = (Convt1dJob){
@@ -87,9 +89,11 @@ static void convt1d_parallel(void (*kern)(float*,const float*,const float*,int,i
             .Ti = Ti, .To = To, .K = K, .Ci = Ci, .Co = Co, .stride = stride,
             .kernel = kern
         };
-        pthread_create(&tid[t], NULL, convt1d_thread, &jobs[t]);
+        tsac_thread_create(&tid[t], convt1d_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) pthread_join(tid[t], NULL);
+    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    free(tid);
+    free(jobs);
 }
 
 /* Thread worker: snake parallel over elements */
@@ -97,40 +101,45 @@ typedef struct {
     int start, end;
     float *o;
     const float *x, *a;
-    int C;
+    int C, T;
 } SnakeJob;
 
-/* Thread worker: snake activation over a slice of channels. */
+/* Thread worker: snake activation over [C, T] layout. */
 static void *snake_thread(void *arg) {
     SnakeJob *j = (SnakeJob *)arg;
+    int T = j->T > 0 ? j->T : 1;
     for (int i = j->start; i < j->end; i++) {
-        float v = j->x[i], al = j->a[i % j->C];
-        if (al < 1e-6f) al = 1e-6f;
+        int c = i / T;
+        if (c >= j->C) c = j->C - 1;
+        float v = j->x[i], al = j->a[c];
         float sa = sinf(al * v);
-        j->o[i] = v + sa * sa / al;
+        j->o[i] = v + (sa * sa) / (al + 1e-9f);
     }
     return NULL;
 }
 
-/* Parallel snake activation: x + sin^2(alpha*x)/alpha per element. */
+/* Parallel snake activation: x + sin^2(alpha*x)/alpha per element in [C, T] layout. */
 static void snake_parallel(float *o, const float *x, const float *a, int n, int C, int n_threads) {
-    if (n_threads <= 1 || n < n_threads * 1024) {
+    if (n_threads <= 1 || n < n_threads * 1024 || C <= 0) {
         snake_s(o, x, a, n, C);
         return;
     }
     int nt = n_threads;
-    pthread_t *tid = (pthread_t *)alloca(nt * sizeof(pthread_t));
-    SnakeJob jobs[nt];
+    int T = n / C;
+    tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
+    SnakeJob *jobs = (SnakeJob *)malloc((size_t)nt * sizeof(SnakeJob));
     int per = (n + nt - 1) / nt;
     for (int t = 0; t < nt; t++) {
         jobs[t] = (SnakeJob){
             .start = t * per,
             .end   = (t + 1) * per < n ? (t + 1) * per : n,
-            .o = o, .x = x, .a = a, .C = C
+            .o = o, .x = x, .a = a, .C = C, .T = T
         };
-        pthread_create(&tid[t], NULL, snake_thread, &jobs[t]);
+        tsac_thread_create(&tid[t], snake_thread, &jobs[t]);
     }
-    for (int t = 0; t < nt; t++) pthread_join(tid[t], NULL);
+    for (int t = 0; t < nt; t++) tsac_thread_join(tid[t]);
+    free(tid);
+    free(jobs);
 }
 
 /* Thread worker: add parallel over elements */
@@ -155,6 +164,6 @@ static void add_parallel(float *o, const float *x, const float *y, int n, int n_
         return;
     }
     int nt = n_threads;
-    pthread_t *tid = (pthread_t *)alloca(nt * sizeof(pthread_t));
-    AddJob jobs[nt];
+    tsac_thread_t *tid = (tsac_thread_t *)malloc((size_t)nt * sizeof(tsac_thread_t));
+    AddJob *jobs = (AddJob *)malloc((size_t)nt * sizeof(AddJob));
     int per = (n + nt - 1) / nt;

@@ -64,6 +64,12 @@ typedef enum {
  */
 TSACContext *tsac_init(TSACBackend backend, int n_threads, const char *model_path);
 
+/* Configure fast mode (1 = skip transformer, 0 = normal transformer + range coder) */
+void tsac_set_fast_mode(TSACContext *ctx, int fast);
+
+/* Set explicit transformer model path (otherwise auto-detected next to DAC model) */
+int  tsac_set_trf_model(TSACContext *ctx, const char *trf_model_path);
+
 /* Free all resources associated with ctx. Safe to call with NULL. */
 void tsac_free(TSACContext *ctx);
 

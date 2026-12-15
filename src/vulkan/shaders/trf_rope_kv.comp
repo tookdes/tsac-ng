@@ -1,0 +1,73 @@
+#version 450
+layout(local_size_x = 256) in;
+
+/* Apply optional RoPE to Q and K in qkv[B * 3 * d_model] and store packed BF16 K, V
+ * into K_cache / V_cache at [layer][b][pos][d_model / 2].
+ * Each invocation handles one pair (i, i+1) for one stream b: total = B * (d_model / 2).
+ */
+layout(std430, binding = 0) buffer QKV        { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Rope { float rope[]; };
+layout(std430, binding = 2) writeonly buffer KCache { uint k_cache[]; };
+layout(std430, binding = 3) writeonly buffer VCache { uint v_cache[]; };
+
+layout(push_constant) uniform PC {
+    int B;
+    int d_model;    /* 512 */
+    int d_head;     /* 64 */
+    int pos;        /* KV slot (0..max_seq-1) */
+    int max_seq;    /* n_ctx (1024) or n_codebooks (9/12) */
+    int layer_idx;
+    int use_rope;
+} pc;
+
+float bf16_rne(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return uintBitsToFloat((u + 0x7FFFu + lsb) & 0xFFFF0000u);
+}
+
+uint f32_to_bf16_u16(float x) {
+    uint u = floatBitsToUint(x);
+    uint lsb = (u >> 16u) & 1u;
+    return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+    uint half_dm = uint(pc.d_model >> 1);
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = uint(pc.B) * half_dm;
+    if (idx >= total) return;
+
+    uint b = idx / half_dm;
+    uint p = idx - b * half_dm; /* pair index 0..(d_model/2 - 1) */
+    uint d0 = p << 1u;
+
+    uint base = b * uint(pc.d_model * 3);
+    float q0 = qkv[base + d0];
+    float q1 = qkv[base + d0 + 1u];
+    float k0 = qkv[base + uint(pc.d_model) + d0];
+    float k1 = qkv[base + uint(pc.d_model) + d0 + 1u];
+    float v0 = qkv[base + uint(pc.d_model * 2) + d0];
+    float v1 = qkv[base + uint(pc.d_model * 2) + d0 + 1u];
+
+    if (pc.use_rope != 0) {
+        uint hd = d0 % uint(pc.d_head);
+        uint r_off = uint(pc.pos) * uint(pc.d_head) + hd;
+        float c = rope[r_off];
+        float s = rope[r_off + 1u];
+
+        precise float nq0 = bf16_rne(fma(q0, c, -(q1 * s)));
+        precise float nq1 = bf16_rne(fma(q1, c, q0 * s));
+        precise float nk0 = bf16_rne(fma(k0, c, -(k1 * s)));
+        precise float nk1 = bf16_rne(fma(k1, c, k0 * s));
+
+        qkv[base + d0] = nq0;
+        qkv[base + d0 + 1u] = nq1;
+        k0 = nk0;
+        k1 = nk1;
+    }
+
+    uint kv_off = ((uint(pc.layer_idx) * uint(pc.B) + b) * uint(pc.max_seq) + uint(pc.pos)) * half_dm + p;
+    k_cache[kv_off] = f32_to_bf16_u16(k0) | (f32_to_bf16_u16(k1) << 16u);
+    v_cache[kv_off] = f32_to_bf16_u16(v0) | (f32_to_bf16_u16(v1) << 16u);
+}
