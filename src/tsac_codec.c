@@ -69,9 +69,13 @@ TSACContext *tsac_init(TSACBackend backend, int n_threads, const char *model_pat
             return NULL;
         }
     }
-    if (backend == TSAC_BACKEND_VULKAN && tsac_vk_init(&ctx->backend_priv) != TSAC_OK) {
-        fprintf(stderr, "Warning: Vulkan init failed, falling back to CPU\n");
-        ctx->backend = TSAC_BACKEND_CPU;
+    if (backend == TSAC_BACKEND_VULKAN) {
+        if (tsac_vk_init(&ctx->backend_priv) != TSAC_OK) {
+            fprintf(stderr, "Warning: Vulkan init failed, falling back to CPU\n");
+            ctx->backend = TSAC_BACKEND_CPU;
+        } else {
+            ctx->vulkan_transformer = 1;
+        }
     }
     ctx->initialized = 1;
     return ctx;

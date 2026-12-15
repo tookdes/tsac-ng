@@ -74,8 +74,12 @@ class ValidationTests(unittest.TestCase):
         gpu = b"[vk] GPU: test device\n[vk_enc] frames=1\n"
         cpu_trf = b"[trf_enc] CPU frames=1\n"
         vk_trf = b"[vk_trf_enc] frames=1\n"
-        self.assertIn("--vulkan", self.runtest("vk", gpu + cpu_trf))
-        self.assertIn("--vulkan-transformer", self.runtest("vk-trf", gpu + vk_trf))
+        vk_cmd = self.runtest("vk", gpu + cpu_trf)
+        self.assertIn("--vulkan", vk_cmd)
+        self.assertIn("--no-vulkan-transformer", vk_cmd)
+        vk_trf_cmd = self.runtest("vk-trf", gpu + vk_trf)
+        self.assertIn("--vulkan", vk_trf_cmd)
+        self.assertNotIn("--no-vulkan-transformer", vk_trf_cmd)
         self.assertIn("-f", self.runtest("vk-trf", gpu, fast=True))
         for engine, wrong_log, fast in (("vk", vk_trf, False), ("vk-trf", cpu_trf, False),
                                         ("vk-trf", vk_trf, True)):

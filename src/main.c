@@ -15,9 +15,9 @@ static void print_usage(const char *prog)
         "  c    compress 44100 Hz mono/stereo WAV (PCM 8/16/24/32, float32)\n"
         "  d    decompress TSAC/TXC to 44100 Hz float32 WAV\n"
         "  t    compress then decompress\n\n"
-        "  --vulkan                request Vulkan DAC + CPU Normal entropy (default CPU)\n"
-        "  --vulkan-transformer    experimental GPU Transformer for Normal; implies --vulkan\n"
-        "                          output may not decode on CPUs or other Vulkan drivers\n"
+        "  --vulkan                request Vulkan GPU (DAC + Transformer; default CPU)\n"
+        "  --no-vulkan-transformer disable Vulkan Transformer (keep Vulkan DAC + CPU Normal)\n"
+        "  --vulkan-transformer    explicitly enable Vulkan Transformer; implies --vulkan\n"
         "  -T n                    CPU thread count (default 1)\n"
         "  -q --n_codebooks n      encoder quality: 1-9 mono, 1-12 stereo (default max)\n"
         "  -f --fast               skip Transformer when encoding; decode auto-detects\n"
@@ -61,13 +61,14 @@ int main(int argc, char **argv)
 {
     TSACBackend backend = TSAC_BACKEND_CPU;
     int n_threads = 1, quality = 0, verbose = 0, fast = 0;
-    int vulkan_transformer = 0;
+    int vulkan_transformer = -1;
     const char *model = NULL, *trf = NULL;
-    enum { OPT_VULKAN_TRANSFORMER = 256 };
+    enum { OPT_VULKAN_TRANSFORMER = 256, OPT_NO_VULKAN_TRANSFORMER = 257 };
     static const struct option long_opts[] = {
         {"cuda", no_argument, 0, 0}, {"hip", no_argument, 0, 0},
         {"vulkan", no_argument, 0, 0}, {"llvm", no_argument, 0, 0},
         {"vulkan-transformer", no_argument, 0, OPT_VULKAN_TRANSFORMER},
+        {"no-vulkan-transformer", no_argument, 0, OPT_NO_VULKAN_TRANSFORMER},
         {"help", no_argument, 0, 'h'}, {"fast", no_argument, 0, 'f'},
         {"n_codebooks", required_argument, 0, 'q'},
         {"separate_channels", no_argument, 0, 's'},
@@ -90,6 +91,9 @@ int main(int argc, char **argv)
         case OPT_VULKAN_TRANSFORMER:
             backend = TSAC_BACKEND_VULKAN;
             vulkan_transformer = 1;
+            break;
+        case OPT_NO_VULKAN_TRANSFORMER:
+            vulkan_transformer = 0;
             break;
         case 's': case 'c': case 1:
             fprintf(stderr, "Error: %s is not supported by this build\n",
@@ -136,8 +140,8 @@ int main(int argc, char **argv)
     if (!ctx) { fputs("Error: failed to initialize codec\n", stderr); return 1; }
     tsac_set_fast_mode(ctx, fast);
     int ret = TSAC_OK;
-    if (vulkan_transformer) {
-        ret = tsac_set_vulkan_transformer(ctx, 1);
+    if (vulkan_transformer >= 0) {
+        ret = tsac_set_vulkan_transformer(ctx, vulkan_transformer);
         /* tsac_init() already reports the fallback when Vulkan is unavailable. */
         if (ret == TSAC_ERR_VK_UNAVAILABLE) ret = TSAC_OK;
     }

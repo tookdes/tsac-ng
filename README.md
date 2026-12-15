@@ -50,8 +50,8 @@ Place options **before** the command: `c` compresses, `d` decompresses, `t` roun
 
 - **Normal (v1)** uses a Transformer, range coding and a CRC32 over decoded codebook indices. A decode succeeds only if the reconstructed indices pass the checksum. A matching CRC does not certify sample-identical WAV output.
 - **Fast (v0)** uses 10-bit packed indices, no Transformer and **no CRC**. Preserve a separate file digest if integrity matters.
-- **CPU** is the default. Use `--vulkan` for GPU DAC with the portable CPU Normal entropy path. On decode, it can retry legacy GPU-written streams only after a CPU CRC mismatch.
-- **`--vulkan-transformer` is experimental.** It also runs the Normal Transformer on Vulkan; range coding is still on CPU. Use it only to test on specific drivers. GPU-written streams may fail CRC on CPU or other GPUs. Keep the source and use `--vulkan` without the experimental flag when sharing or archiving. Fast mode does not use a Transformer.
+- **CPU** is the default. Use `--vulkan` for GPU DAC and GPU Normal Transformer probability inference (range coding still runs on CPU). Recoverable GPU Transformer failures fall back to CPU automatically.
+- **Need maximum cross-driver portability?** Pass `--vulkan --no-vulkan-transformer` to keep GPU DAC while forcing CPU Normal entropy coding (the decoder can still retry Vulkan after a CPU CRC mismatch for legacy GPU-written streams). Fast mode does not use a Transformer.
 - **CUDA, HIP and LLVM** are research code, not selectable production backends.
 - The file API buffers the full PCM. For 977,205 mono blocks that buffer alone needs 2,001,315,840 bytes (1.86 GiB). Earlier `max_memory` values estimated model storage, not process peaks. Measure wall time and peak memory on your own system; historical benchmarks are not guarantees for this build.
 

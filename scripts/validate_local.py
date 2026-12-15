@@ -157,9 +157,9 @@ def run(args, engine, action, source, dest, fast, quality, model_channels, frame
         if not fast:
             flags += ["-M", str(args.models / ("tsac_" + suffix))]
         if engine == "vk":
-            flags += ["--vulkan"]
+            flags += ["--vulkan", "--no-vulkan-transformer"]
         elif engine == "vk-trf":
-            flags += ["--vulkan-transformer"]
+            flags += ["--vulkan"]
     if action == "c":
         flags += ["-q", str(quality)]
         if fast:

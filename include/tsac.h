@@ -73,13 +73,13 @@ TSACContext *tsac_init(TSACBackend backend, int n_threads, const char *model_pat
 void tsac_set_fast_mode(TSACContext *ctx, int fast);
 
 /*
- * Opt in to the experimental Vulkan Transformer for Normal mode. By default
- * Vulkan accelerates the DAC, and new Normal streams use CPU entropy coding.
- * A default-mode Vulkan decoder may retry the GPU on a CPU CRC mismatch.
- * Experimental streams may not decode on CPUs or on other Vulkan drivers.
- * Recoverable Transformer failures can fall back to CPU. Fast is unaffected.
+ * Enable or disable the Vulkan Transformer for Normal mode. When initialized
+ * with TSAC_BACKEND_VULKAN, the Vulkan Transformer is enabled by default for
+ * Normal probability inference (range coding still runs on CPU). Passing zero
+ * opts out to CPU Normal entropy while keeping Vulkan DAC acceleration; a
+ * CPU-entropy Vulkan decoder may still retry the GPU on a CPU CRC mismatch.
+ * Recoverable Transformer failures fall back to CPU. Fast is unaffected.
  * Returns TSAC_ERR_VK_UNAVAILABLE if enabling without an active Vulkan backend.
- * Passing zero restores the default.
  */
 int tsac_set_vulkan_transformer(TSACContext *ctx, int enabled);
 
